@@ -4,7 +4,11 @@
 
 # 行情中转公网入口：透明传递真实客户端 IP 至 scanalysis-relay:8080
 {$QUOTE_DOMAIN} {
-	encode gzip zstd
+	# 跳过插件 ZIP 包二次压缩，保留准确的 Content-Length
+	@compressible {
+		not path /v1/plugins/*/packages/*
+	}
+	encode @compressible gzip zstd
 
 	reverse_proxy scanalysis-relay:8080 {
 		header_up X-Real-IP {remote_host}

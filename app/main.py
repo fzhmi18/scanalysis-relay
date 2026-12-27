@@ -4,12 +4,14 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import hashlib
 import logging
+from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import (
     AuthDecision,
@@ -28,6 +30,12 @@ from .cache import (
 )
 from .collector import FullMinuteCollector, rows_to_columnar
 from .config import Settings, load_settings, parse_trusted_proxy_networks
+from .releases import (
+    CorruptPluginReleaseError,
+    InvalidPluginRequestError,
+    PluginReleaseNotFoundError,
+    PluginReleaseStore,
+)
 from .schemas import (
     AuthVerifyResponse,
     ColumnarMinuteResponse,
@@ -35,6 +43,7 @@ from .schemas import (
     FullMinuteBatchRequest,
     HealthResponse,
     MinuteRequest,
+    PluginReleaseManifest,
 )
 from .sources.aggregator import SnapshotToMinuteAggregator
 from .sources.client_sina import SinaClient
@@ -63,6 +72,22 @@ def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
     return False
 
 
+class _SelectiveGZipMiddleware:
+    """Apply GZipMiddleware except for plugin .zip package downloads."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 1024) -> None:
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if path.startswith("/v1/plugins/") and path.endswith(".zip"):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip_app(scope, receive, send)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -75,7 +100,9 @@ def create_app(
     cfg = settings or load_settings()
     trusted_networks = parse_trusted_proxy_networks(cfg.trusted_proxy_ips)
     rate_limiter = PerKeyRateLimiter(rpm=cfg.per_key_rpm)
+    update_rate_limiter = PerKeyRateLimiter(rpm=cfg.plugin_update_rpm)
     authenticator = LicenseGateAuthenticator(cfg, http_client=auth_http_client)
+    release_store = PluginReleaseStore(cfg.plugin_releases_dir)
     owns_tencent = tencent_client is None
     owns_sina = sina_client is None
     tc = tencent_client or TencentClient(timeout=8.0, max_workers=6, batch_size=80)
@@ -109,11 +136,13 @@ def create_app(
         redoc_url=None,
         lifespan=lifespan,
     )
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
 
     app.state.settings = cfg
     app.state.authenticator = authenticator
     app.state.rate_limiter = rate_limiter
+    app.state.update_rate_limiter = update_rate_limiter
+    app.state.release_store = release_store
     app.state.depth5_cache = depth5_cache
     app.state.minute_cache = minute_cache
     app.state.collector = collector
@@ -130,6 +159,17 @@ def create_app(
     async def require_auth(request: Request) -> AuthDecision:
         token = extract_bearer_token(request)
         rate_limiter.check_and_record(hash_key(token))
+        client_ip = extract_client_ip(request, trusted_networks)
+        return await authenticator.verify(
+            token,
+            client_ip=client_ip,
+            endpoint=request.url.path,
+            bypass_cache=False,
+        )
+
+    async def require_update_auth(request: Request) -> AuthDecision:
+        token = extract_bearer_token(request)
+        update_rate_limiter.check_and_record(hash_key(token))
         client_ip = extract_client_ip(request, trusted_networks)
         return await authenticator.verify(
             token,
@@ -261,6 +301,55 @@ def create_app(
 
         payload = collector.get_latest_columnar(symbols=norm_symbols, count=count)
         return JSONResponse(content=payload, headers={"ETag": etag})
+
+    @app.get("/v1/plugins/{name}/latest", response_model=PluginReleaseManifest)
+    async def get_plugin_latest(
+        name: str,
+        request: Request,
+        _auth: AuthDecision = Depends(require_update_auth),
+    ) -> Response:
+        try:
+            manifest, etag = await run_in_threadpool(release_store.get_latest, name)
+        except InvalidPluginRequestError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except PluginReleaseNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except CorruptPluginReleaseError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(content=manifest, headers=headers)
+
+    @app.get("/v1/plugins/{name}/packages/{version}.zip")
+    async def get_plugin_package(
+        name: str,
+        version: str,
+        request: Request,
+        _auth: AuthDecision = Depends(require_update_auth),
+    ) -> Response:
+        try:
+            pkg_path, _size, etag = await run_in_threadpool(release_store.get_package, name, version)
+        except InvalidPluginRequestError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except PluginReleaseNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except CorruptPluginReleaseError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=31536000, immutable",
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return FileResponse(
+            path=pkg_path,
+            media_type="application/zip",
+            filename=f"{name}-{version}.zip",
+            headers=headers,
+        )
 
     return app
 

@@ -124,3 +124,60 @@ python build_package.py --relay-url http://host.docker.internal:8080
 ```
 
 生成的 `scanalysis-2.0.0.zip` 直接上传至 `stock-cycle-analysis`（「设置 → 数据源 → 导入插件」），在界面填入为该用户签发的独立 API Key 后即可启用。
+
+---
+
+## 6. 受控外部数据源插件更新源（免重启发版）
+
+`scanalysis-relay` 内置只读插件更新分发接口（`GET /v1/plugins/{name}/latest` 与 `GET /v1/plugins/{name}/packages/{version}.zip`），复用 LicenseGate 鉴权但使用独立的 `PLUGIN_UPDATE_RPM` 限流器，不消耗用户的行情 RPM 配额。
+
+### 6.1 准备发布目录
+
+在 `scanalysis-relay` 目录下创建只读挂载目录（Docker Compose 默认将 `./releases` 只读挂载至容器内 `/data/releases`）：
+
+```bash
+mkdir -p ./releases/scanalysis/packages
+```
+
+目录结构要求：
+
+```text
+./releases/
+└── scanalysis/
+    ├── latest.json
+    └── packages/
+        └── 2.1.0.zip
+```
+
+### 6.2 原子发布新版本（无需重启容器）
+
+1. **先上传 ZIP 包**（切勿先更新 `latest.json`，否则客户端检查更新时会触发 `503`）：
+   ```bash
+   cp /path/to/scanalysis-2.1.0.zip ./releases/scanalysis/packages/2.1.0.zip
+   sha256sum ./releases/scanalysis/packages/2.1.0.zip
+   stat -c%s ./releases/scanalysis/packages/2.1.0.zip
+   ```
+2. **写入临时清单并原子替换 `latest.json`**（同文件系统下 `mv` 为原子操作，`scanalysis-relay` 通过 `(mtime_ns, size)` 自动感知并即时生效）：
+   ```bash
+   cat <<'EOF' > ./releases/scanalysis/.latest.json.tmp
+   {
+     "schema": 1,
+     "name": "scanalysis",
+     "version": "2.1.0",
+     "download_url": "/v1/plugins/scanalysis/packages/2.1.0.zip",
+     "sha256": "<替换为64位小写sha256>",
+     "size": 48120,
+     "requires_app": ">=0.1.0",
+     "requires_python": ">=3.11",
+     "platforms": ["any"],
+     "changelog": "修复若干问题并优化行情拉取稳定性",
+     "published_at": "2026-12-27T10:00:00Z"
+   }
+   EOF
+   mv -f ./releases/scanalysis/.latest.json.tmp ./releases/scanalysis/latest.json
+   ```
+
+### 6.3 紧急撤回 / 回滚
+
+- **回滚到上一版本**：确认 `packages/<prev_version>.zip` 仍在目录中，将指向 `<prev_version>` 的清单写入 `.latest.json.tmp` 后执行 `mv -f ./releases/scanalysis/.latest.json.tmp ./releases/scanalysis/latest.json`。
+- **紧急下线更新源**：移走或删除 `latest.json`（接口立即返回 `404`），或在 `.env` 中将 `PLUGIN_RELEASES_DIR=` 置空并重启 `scanalysis-relay`。

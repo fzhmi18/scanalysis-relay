@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 MINUTE_COLUMNS: list[str] = [
     "symbol",
@@ -73,3 +73,23 @@ class HealthResponse(BaseModel):
     frame_version: int
     collector: dict[str, Any]
     cache: dict[str, int]
+
+
+class PluginReleaseManifest(BaseModel):
+    """Response payload for GET /v1/plugins/{name}/latest."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_version: Literal[1] = Field(default=1, alias="schema")
+    name: str
+    version: str
+    download_url: str
+    sha256: str
+    size: int
+    requires_app: str | None = None
+    requires_python: str | None = None
+    platforms: list[str] | None = None
+    changelog: str | None = None
+    published_at: str | None = None
+    signature: str | None = None
+    min_upgrade_from: str | None = None

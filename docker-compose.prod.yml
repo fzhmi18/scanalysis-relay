@@ -81,6 +81,10 @@ services:
       COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-8}
       COLLECTOR_ENABLED: ${COLLECTOR_ENABLED:-true}
       RELAY_UNIVERSE_SYMBOLS: ${RELAY_UNIVERSE_SYMBOLS:-}
+      PLUGIN_RELEASES_DIR: ${PLUGIN_RELEASES_DIR:-/data/releases}
+      PLUGIN_UPDATE_RPM: ${PLUGIN_UPDATE_RPM:-30}
+    volumes:
+      - ./releases:/data/releases:ro
     networks:
       - internal
     healthcheck:

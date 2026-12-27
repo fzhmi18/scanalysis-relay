@@ -69,6 +69,8 @@ class Settings:
     minute_today_cache_ttl_seconds: float = 15.0
     collector_interval_seconds: float = 8.0
     collector_enabled: bool = True
+    plugin_releases_dir: str = ""
+    plugin_update_rpm: int = 30
 
 
 def load_settings() -> Settings:
@@ -97,4 +99,6 @@ def load_settings() -> Settings:
             os.getenv("COLLECTOR_INTERVAL_SECONDS"), 8.0, minimum=1.0
         ),
         collector_enabled=_parse_bool(os.getenv("COLLECTOR_ENABLED"), True),
+        plugin_releases_dir=os.getenv("PLUGIN_RELEASES_DIR", "").strip(),
+        plugin_update_rpm=_parse_int(os.getenv("PLUGIN_UPDATE_RPM"), 30, minimum=0),
     )
