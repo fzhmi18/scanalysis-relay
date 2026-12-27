@@ -1,0 +1,359 @@
+"""Thread-safe in-memory TTL caches with single-flight coalescing for market data."""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from .sources.symbols import normalize_symbol
+
+logger = logging.getLogger(__name__)
+
+_BJ_TZ = timezone(timedelta(hours=8))
+_MISSING = object()
+
+
+def to_beijing_naive(value: datetime | date | None, *, is_end: bool = False) -> datetime | None:
+    """Convert datetime/date to naive Beijing datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(_BJ_TZ).replace(tzinfo=None)
+        return value
+    if is_end:
+        return datetime(value.year, value.month, value.day, 23, 59, 59)
+    return datetime(value.year, value.month, value.day, 0, 0, 0)
+
+
+def format_beijing_iso(dt: datetime) -> str:
+    """Format a datetime as naive Beijing ISO string YYYY-MM-DDTHH:MM:SS."""
+    naive = to_beijing_naive(dt)
+    assert naive is not None
+    return naive.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def normalize_unique_symbols(symbols: list[str], asset_type: str = "stock") -> list[str]:
+    """Normalize and deduplicate symbols while preserving input order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        try:
+            std = normalize_symbol(raw, asset_type=asset_type)
+        except ValueError as exc:
+            logger.warning("Skipping invalid symbol %r: %s", raw, exc)
+            continue
+        if std not in seen:
+            seen.add(std)
+            out.append(std)
+    return out
+
+
+class Depth5Cache:
+    """Per-symbol TTL cache with single-flight batch coalescing for 5-level order books."""
+
+    def __init__(self, ttl_seconds: float = 3.0) -> None:
+        self._ttl = max(0.0, ttl_seconds)
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._in_flight: dict[str, Future[dict | None]] = {}
+
+    def size(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+            for k in expired:
+                del self._cache[k]
+            return len(self._cache)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def get_or_fetch(
+        self,
+        symbols: list[str],
+        fetcher: Callable[[list[str]], dict[str, dict]],
+    ) -> dict[str, dict]:
+        """Fetch depth5 for `symbols`, querying upstream only for cache-missed symbols."""
+        norm_symbols = normalize_unique_symbols(symbols, asset_type="stock")
+        if not norm_symbols:
+            return {}
+
+        now = time.monotonic()
+        hits: dict[str, Any] = {}
+        wait_futures: dict[str, Future[dict | None]] = {}
+        own_futures: dict[str, Future[dict | None]] = {}
+        to_fetch: list[str] = []
+
+        with self._lock:
+            for sym in norm_symbols:
+                if self._ttl > 0:
+                    entry = self._cache.get(sym)
+                    if entry is not None:
+                        exp, val = entry
+                        if now < exp:
+                            hits[sym] = val
+                            continue
+                        del self._cache[sym]
+
+                existing_fut = self._in_flight.get(sym)
+                if existing_fut is not None:
+                    wait_futures[sym] = existing_fut
+                else:
+                    fut: Future[dict | None] = Future()
+                    self._in_flight[sym] = fut
+                    own_futures[sym] = fut
+                    to_fetch.append(sym)
+
+        if to_fetch:
+            try:
+                fetched = fetcher(to_fetch)
+            except Exception as exc:
+                with self._lock:
+                    for sym in to_fetch:
+                        self._in_flight.pop(sym, None)
+                        own_futures[sym].set_exception(exc)
+                raise
+
+            exp_at = time.monotonic() + self._ttl
+            with self._lock:
+                for sym in to_fetch:
+                    book = fetched.get(sym)
+                    if self._ttl > 0:
+                        self._cache[sym] = (exp_at, book if book is not None else _MISSING)
+                    self._in_flight.pop(sym, None)
+                    own_futures[sym].set_result(book)
+                    if book is not None:
+                        hits[sym] = book
+
+        for sym, fut in wait_futures.items():
+            book = fut.result()
+            if book is not None:
+                hits[sym] = book
+
+        result: dict[str, dict] = {}
+        for sym in norm_symbols:
+            val = hits.get(sym, _MISSING)
+            if val is not _MISSING and val is not None:
+                result[sym] = val
+        return result
+
+
+class MinuteCache:
+    """Layered TTL cache for 1-minute bars (Sina 5d history + Tencent intraday)."""
+
+    def __init__(
+        self,
+        history_ttl_seconds: float = 600.0,
+        today_ttl_seconds: float = 15.0,
+    ) -> None:
+        self._history_ttl = max(0.0, history_ttl_seconds)
+        self._today_ttl = max(0.0, today_ttl_seconds)
+        self._lock = threading.Lock()
+        # (symbol, asset_type, trade_date) -> (expires_at, list[dict])
+        self._hist_day_cache: dict[tuple[str, str, date], tuple[float, list[dict]]] = {}
+        # (symbol, asset_type) -> (expires_at, list[date])
+        self._hist_index_cache: dict[tuple[str, str], tuple[float, list[date]]] = {}
+        self._hist_inflight: dict[tuple[str, str], Future[list[dict]]] = {}
+        # (symbol, asset_type) -> (expires_at, list[dict])
+        self._today_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+        self._today_inflight: dict[tuple[str, str], Future[list[dict]]] = {}
+
+    def stats(self) -> dict[str, int]:
+        now = time.monotonic()
+        with self._lock:
+            for k in [k for k, (exp, _) in self._hist_day_cache.items() if exp <= now]:
+                del self._hist_day_cache[k]
+            for k in [k for k, (exp, _) in self._today_cache.items() if exp <= now]:
+                del self._today_cache[k]
+            return {
+                "minute_history_days": len(self._hist_day_cache),
+                "minute_today": len(self._today_cache),
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hist_day_cache.clear()
+            self._hist_index_cache.clear()
+            self._today_cache.clear()
+
+    def get_history_bars(
+        self,
+        symbol: str,
+        asset_type: str,
+        sina_fetcher: Callable[[str, str], list[dict]],
+    ) -> list[dict]:
+        """Get cached or fresh Sina 5-day history bars for one normalized symbol."""
+        key = (symbol, asset_type)
+        now = time.monotonic()
+        wait_fut: Future[list[dict]] | None = None
+        own_fut: Future[list[dict]] | None = None
+
+        with self._lock:
+            if self._history_ttl > 0:
+                idx_entry = self._hist_index_cache.get(key)
+                if idx_entry is not None:
+                    idx_exp, trade_dates = idx_entry
+                    if now < idx_exp:
+                        bars: list[dict] = []
+                        all_valid = True
+                        for td in trade_dates:
+                            day_entry = self._hist_day_cache.get((symbol, asset_type, td))
+                            if day_entry is None or now >= day_entry[0]:
+                                all_valid = False
+                                break
+                            bars.extend(day_entry[1])
+                        if all_valid:
+                            return bars
+
+            existing = self._hist_inflight.get(key)
+            if existing is not None:
+                wait_fut = existing
+            else:
+                own_fut = Future()
+                self._hist_inflight[key] = own_fut
+
+        if wait_fut is not None:
+            return wait_fut.result()
+
+        assert own_fut is not None
+        try:
+            bars = sina_fetcher(symbol, asset_type)
+        except Exception as exc:
+            with self._lock:
+                self._hist_inflight.pop(key, None)
+                own_fut.set_exception(exc)
+            raise
+
+        grouped: dict[date, list[dict]] = {}
+        for bar in bars:
+            dt = to_beijing_naive(bar["datetime"])
+            assert dt is not None
+            grouped.setdefault(dt.date(), []).append(bar)
+
+        exp_at = time.monotonic() + self._history_ttl
+        sorted_dates = sorted(grouped.keys())
+        with self._lock:
+            if self._history_ttl > 0:
+                for td, day_bars in grouped.items():
+                    self._hist_day_cache[(symbol, asset_type, td)] = (exp_at, day_bars)
+                self._hist_index_cache[key] = (exp_at, sorted_dates)
+            self._hist_inflight.pop(key, None)
+            own_fut.set_result(bars)
+        return bars
+
+    def get_today_bars(
+        self,
+        symbol: str,
+        asset_type: str,
+        tencent_fetcher: Callable[[str, str], list[dict]],
+    ) -> list[dict]:
+        """Get cached or fresh Tencent intraday 1m bars for one normalized symbol."""
+        key = (symbol, asset_type)
+        now = time.monotonic()
+        wait_fut: Future[list[dict]] | None = None
+        own_fut: Future[list[dict]] | None = None
+
+        with self._lock:
+            if self._today_ttl > 0:
+                entry = self._today_cache.get(key)
+                if entry is not None:
+                    exp, bars = entry
+                    if now < exp:
+                        return bars
+                    del self._today_cache[key]
+
+            existing = self._today_inflight.get(key)
+            if existing is not None:
+                wait_fut = existing
+            else:
+                own_fut = Future()
+                self._today_inflight[key] = own_fut
+
+        if wait_fut is not None:
+            return wait_fut.result()
+
+        assert own_fut is not None
+        try:
+            bars = tencent_fetcher(symbol, asset_type)
+        except Exception as exc:
+            with self._lock:
+                self._today_inflight.pop(key, None)
+                own_fut.set_exception(exc)
+            raise
+
+        exp_at = time.monotonic() + self._today_ttl
+        with self._lock:
+            if self._today_ttl > 0:
+                self._today_cache[key] = (exp_at, bars)
+            self._today_inflight.pop(key, None)
+            own_fut.set_result(bars)
+        return bars
+
+    def get_minute_bars(
+        self,
+        symbols: list[str],
+        start_time: datetime | date | None,
+        end_time: datetime | date | None,
+        asset_type: str,
+        sina_fetcher: Callable[[str, str], list[dict]],
+        tencent_fetcher: Callable[[str, str], list[dict]],
+    ) -> list[dict]:
+        """Merge Sina history + Tencent intraday bars, crop to [start_time, end_time], and format."""
+        norm_symbols = normalize_unique_symbols(symbols, asset_type=asset_type)
+        if not norm_symbols:
+            return []
+
+        start_dt = to_beijing_naive(start_time, is_end=False)
+        end_dt = to_beijing_naive(end_time, is_end=True)
+        today_bj = datetime.now(_BJ_TZ).date()
+
+        need_today = (
+            (start_dt is None or start_dt.date() <= today_bj)
+            and (end_dt is None or end_dt.date() >= today_bj)
+        )
+        need_history = start_dt is None or start_dt.date() < today_bj
+
+        out: list[dict] = []
+        for sym in norm_symbols:
+            merged: dict[datetime, dict] = {}
+            if need_history:
+                for bar in self.get_history_bars(sym, asset_type, sina_fetcher):
+                    dt = to_beijing_naive(bar["datetime"])
+                    assert dt is not None
+                    if start_dt is not None and dt < start_dt:
+                        continue
+                    if end_dt is not None and dt > end_dt:
+                        continue
+                    merged[dt] = {**bar, "symbol": sym, "datetime": dt}
+
+            if need_today:
+                for bar in self.get_today_bars(sym, asset_type, tencent_fetcher):
+                    dt = to_beijing_naive(bar["datetime"])
+                    assert dt is not None
+                    if start_dt is not None and dt < start_dt:
+                        continue
+                    if end_dt is not None and dt > end_dt:
+                        continue
+                    merged[dt] = {**bar, "symbol": sym, "datetime": dt}
+
+            for dt in sorted(merged.keys()):
+                row = merged[dt]
+                out.append(
+                    {
+                        "symbol": row["symbol"],
+                        "datetime": format_beijing_iso(dt),
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": float(row["volume"]),
+                        "amount": float(row["amount"]) if row["amount"] is not None else None,
+                    }
+                )
+        return out

@@ -1,0 +1,353 @@
+"""Tencent Finance HTTP client for batch snapshots (depth5 + intraday) and 1m intraday bars."""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from .errors import ProviderRequestError
+from .symbols import from_vendor_code, to_tencent_code
+
+logger = logging.getLogger(__name__)
+
+_BJ_TZ = timezone(timedelta(hours=8))
+_QUOTE_URL = "https://qt.gtimg.cn/q={codes}"
+_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+_LINE_RE = re.compile(r'v_([a-z]{2}\d{6})="([^"]*)";?')
+
+_DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://gu.qq.com/",
+}
+
+
+@dataclass(slots=True)
+class QuoteSnapshot:
+    """Parsed Tencent real-time snapshot for one symbol."""
+
+    symbol: str
+    price: float
+    prev_close: float
+    open: float
+    high: float
+    low: float
+    cum_volume_lots: float
+    cum_amount_yuan: float | None
+    bids: list[list[float | int]]
+    asks: list[list[float | int]]
+    bid_volumes: list[int]
+    ask_volumes: list[int]
+    timestamp_ms: int
+    beijing_dt: datetime
+    suspended: bool
+
+
+def _safe_float(val: str, default: float = 0.0) -> float:
+    try:
+        return float(val) if val else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: str, default: int = 0) -> int:
+    try:
+        return int(float(val)) if val else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_beijing_ts(raw_ts: str) -> tuple[datetime, int]:
+    """Parse Tencent `YYYYMMDDHHMMSS` into (naive Beijing datetime, epoch_ms)."""
+    text = (raw_ts or "").strip()
+    if len(text) >= 14 and text[:14].isdigit():
+        dt = datetime.strptime(text[:14], "%Y%m%d%H%M%S")
+        epoch_ms = int(dt.replace(tzinfo=_BJ_TZ).timestamp() * 1000)
+        return dt, epoch_ms
+    now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None, microsecond=0)
+    epoch_ms = int(now_bj.replace(tzinfo=_BJ_TZ).timestamp() * 1000)
+    return now_bj, epoch_ms
+
+
+def _parse_cum_amount(parts: list[str]) -> float | None:
+    """Extract cumulative turnover in yuan from Tencent snapshot fields."""
+    # Field 35 is often `price/volume_shares/amount_yuan`
+    if len(parts) > 35 and "/" in parts[35]:
+        sub = parts[35].split("/")
+        if len(sub) >= 3:
+            amt = _safe_float(sub[2], -1.0)
+            if amt >= 0.0:
+                return amt
+    # Field 37 is turnover in 10,000 yuan (万元)
+    if len(parts) > 37 and parts[37]:
+        amt_wan = _safe_float(parts[37], -1.0)
+        if amt_wan >= 0.0:
+            return amt_wan * 10000.0
+    return None
+
+
+def parse_tencent_quote_line(vendor_code: str, payload: str) -> QuoteSnapshot | None:
+    """Parse a single `v_sh600519="..."` payload into QuoteSnapshot."""
+    parts = payload.split("~")
+    if len(parts) < 31:
+        return None
+
+    symbol = from_vendor_code(vendor_code)
+    price = _safe_float(parts[3])
+    prev_close = _safe_float(parts[4])
+    open_price = _safe_float(parts[5])
+    cum_vol_lots = _safe_float(parts[36]) if len(parts) > 36 and parts[36] else _safe_float(parts[6])
+    cum_amt_yuan = _parse_cum_amount(parts)
+
+    high = _safe_float(parts[33]) if len(parts) > 33 and parts[33] else price
+    low = _safe_float(parts[34]) if len(parts) > 34 and parts[34] else price
+
+    bids: list[list[float | int]] = []
+    bid_volumes: list[int] = []
+    for i in range(5):
+        p = _safe_float(parts[9 + i * 2])
+        v = _safe_int(parts[10 + i * 2])
+        bids.append([p, v])
+        bid_volumes.append(v)
+
+    asks: list[list[float | int]] = []
+    ask_volumes: list[int] = []
+    for i in range(5):
+        p = _safe_float(parts[19 + i * 2])
+        v = _safe_int(parts[20 + i * 2])
+        asks.append([p, v])
+        ask_volumes.append(v)
+
+    beijing_dt, timestamp_ms = _parse_beijing_ts(parts[30])
+
+    # Suspended / delisted / missing order book detection:
+    # Real limit-up has bids[0] > 0 and asks[0] == [0, 0]; real limit-down has asks[0] > 0 and bids[0] == [0, 0].
+    # Only when BOTH all bid prices <= 0 AND all ask prices <= 0 (or price <= 0 with no quotes) is it suspended/missing.
+    has_any_bid_price = any(b[0] > 0 for b in bids)
+    has_any_ask_price = any(a[0] > 0 for a in asks)
+    suspended = (price <= 0.0 and open_price <= 0.0) or (not has_any_bid_price and not has_any_ask_price)
+
+    return QuoteSnapshot(
+        symbol=symbol,
+        price=price,
+        prev_close=prev_close,
+        open=open_price,
+        high=high,
+        low=low,
+        cum_volume_lots=cum_vol_lots,
+        cum_amount_yuan=cum_amt_yuan,
+        bids=bids,
+        asks=asks,
+        bid_volumes=bid_volumes,
+        ask_volumes=ask_volumes,
+        timestamp_ms=timestamp_ms,
+        beijing_dt=beijing_dt,
+        suspended=suspended,
+    )
+
+
+class TencentClient:
+    """Thread-safe Tencent Finance HTTP client."""
+
+    def __init__(self, timeout: float = 8.0, max_workers: int = 6, batch_size: int = 80) -> None:
+        self._timeout = timeout
+        self._max_workers = max(1, min(max_workers, 8))
+        self._batch_size = max(1, min(batch_size, 100))
+        self._sem = threading.Semaphore(self._max_workers)
+        self._lock = threading.Lock()
+        self._client = httpx.Client(
+            timeout=timeout,
+            headers=_DEFAULT_HEADERS,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._client.close()
+
+    def _fetch_single_batch(self, vendor_codes: list[str]) -> dict[str, QuoteSnapshot]:
+        if not vendor_codes:
+            return {}
+        url = _QUOTE_URL.format(codes=",".join(vendor_codes))
+        with self._sem:
+            resp = self._client.get(url)
+            resp.raise_for_status()
+            text = resp.content.decode("gbk", errors="replace")
+
+        out: dict[str, QuoteSnapshot] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            m = _LINE_RE.match(line)
+            if not m:
+                continue
+            vendor_code, payload = m.group(1), m.group(2)
+            if not payload:
+                continue
+            snap = parse_tencent_quote_line(vendor_code, payload)
+            if snap is not None:
+                out[snap.symbol] = snap
+        return out
+
+    def fetch_quotes_batch(
+        self,
+        symbols: list[str],
+        asset_type: str = "stock",
+    ) -> dict[str, QuoteSnapshot]:
+        """Fetch real-time snapshots in bounded concurrent batches.
+
+        Single batch failures log a warning and are skipped so they do not fail other batches.
+        """
+        if not symbols:
+            return {}
+
+        code_pairs: list[tuple[str, str]] = []
+        for sym in symbols:
+            try:
+                code_pairs.append((sym, to_tencent_code(sym, asset_type=asset_type)))
+            except ValueError as exc:
+                logger.warning("Skipping invalid symbol %r: %s", sym, exc)
+
+        if not code_pairs:
+            return {}
+
+        batches = [
+            [vc for _, vc in code_pairs[i : i + self._batch_size]]
+            for i in range(0, len(code_pairs), self._batch_size)
+        ]
+
+        results: dict[str, QuoteSnapshot] = {}
+        if len(batches) == 1:
+            try:
+                results.update(self._fetch_single_batch(batches[0]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Tencent snapshot batch 1/1 failed (%d symbols): %s", len(batches[0]), exc)
+            return results
+
+        with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+            future_map = {
+                pool.submit(self._fetch_single_batch, batch): (idx + 1, len(batch))
+                for idx, batch in enumerate(batches)
+            }
+            for fut in as_completed(future_map):
+                batch_idx, batch_len = future_map[fut]
+                try:
+                    results.update(fut.result())
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Tencent snapshot batch %d/%d failed (%d symbols): %s",
+                        batch_idx,
+                        len(batches),
+                        batch_len,
+                        exc,
+                    )
+        return results
+
+    def fetch_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
+        """Fetch 5-level order books keyed by standard symbol.
+
+        Omits suspended, delisted, or missing order-book symbols instead of fabricating 0s.
+        """
+        snaps = self.fetch_quotes_batch(symbols, asset_type="stock")
+        depth: dict[str, dict] = {}
+        for sym, snap in snaps.items():
+            if snap.suspended:
+                continue
+            depth[sym] = {
+                "asks": snap.asks,
+                "bids": snap.bids,
+                "ask_volumes": snap.ask_volumes,
+                "bid_volumes": snap.bid_volumes,
+                "timestamp": snap.timestamp_ms,
+            }
+        return depth
+
+    def fetch_intraday_minute(self, symbol: str, asset_type: str = "stock") -> list[dict]:
+        """Fetch today's 1-minute bars from Tencent minute query endpoint."""
+        tc_code = to_tencent_code(symbol, asset_type=asset_type)
+        std_symbol = from_vendor_code(tc_code)
+        try:
+            with self._sem:
+                resp = self._client.get(_MINUTE_URL, params={"code": tc_code})
+                resp.raise_for_status()
+                body = resp.json()
+        except httpx.HTTPError as exc:
+            raise ProviderRequestError(f"Tencent minute request failed for {std_symbol}: {exc}") from exc
+        except ValueError as exc:
+            raise ProviderRequestError(f"Tencent minute invalid JSON for {std_symbol}: {exc}") from exc
+
+        if not isinstance(body, dict) or body.get("code", -1) != 0:
+            raise ProviderRequestError(f"Tencent minute API error for {std_symbol}: {body}")
+
+        node = (body.get("data") or {}).get(tc_code) or {}
+        minute_block = node.get("data") or {}
+        trade_date_str = str(minute_block.get("date") or "").strip()
+        raw_rows = minute_block.get("data") or []
+        if not trade_date_str or len(trade_date_str) != 8 or not raw_rows:
+            return []
+
+        base_date = datetime.strptime(trade_date_str, "%Y%m%d")
+        bars: list[dict] = []
+        prev_cum_vol: float | None = None
+        prev_cum_amt: float | None = None
+        prev_price: float | None = None
+
+        for entry in raw_rows:
+            if not isinstance(entry, str):
+                continue
+            tokens = entry.split()
+            if len(tokens) < 3:
+                continue
+            hhmm = tokens[0]
+            if len(hhmm) != 4 or not hhmm.isdigit():
+                continue
+            hour = int(hhmm[:2])
+            minute = int(hhmm[2:])
+            price = _safe_float(tokens[1], -1.0)
+            if price <= 0.0:
+                continue
+            cur_cum_vol = _safe_float(tokens[2], 0.0)
+            cur_cum_amt = _safe_float(tokens[3], -1.0) if len(tokens) >= 4 else None
+
+            if prev_cum_vol is None:
+                vol = max(0.0, cur_cum_vol)
+            else:
+                vol = max(0.0, cur_cum_vol - prev_cum_vol)
+            prev_cum_vol = cur_cum_vol
+
+            if cur_cum_amt is not None and cur_cum_amt >= 0.0:
+                if prev_cum_amt is None:
+                    amt: float | None = max(0.0, cur_cum_amt)
+                else:
+                    amt = max(0.0, cur_cum_amt - prev_cum_amt)
+                prev_cum_amt = cur_cum_amt
+            else:
+                amt = None
+
+            dt = base_date.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            open_px = prev_price if prev_price is not None else price
+            high_px = max(open_px, price)
+            low_px = min(open_px, price)
+            prev_price = price
+
+            bars.append(
+                {
+                    "symbol": std_symbol,
+                    "datetime": dt,
+                    "open": float(open_px),
+                    "high": float(high_px),
+                    "low": float(low_px),
+                    "close": float(price),
+                    "volume": float(vol),
+                    "amount": float(amt) if amt is not None else None,
+                }
+            )
+        return bars
