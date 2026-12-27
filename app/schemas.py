@@ -6,6 +6,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+MINUTE_COLUMNS: list[str] = [
+    "symbol",
+    "datetime",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+]
+
 
 class Depth5Request(BaseModel):
     """Request payload for POST /v1/depth5."""
@@ -33,23 +44,17 @@ class MinuteRequest(BaseModel):
     freq: Literal["1m"] = "1m"
 
 
-class MinuteBarOut(BaseModel):
-    """Standardized 1-minute bar row."""
+class ColumnarMinuteResponse(BaseModel):
+    """Compact columnar 1-minute bar response."""
 
-    symbol: str
-    datetime: str
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
-    amount: float | None = None
+    columns: list[str] = Field(default_factory=lambda: list(MINUTE_COLUMNS))
+    rows: list[list[Any]] = Field(default_factory=list)
 
 
 class FullMinuteBatchRequest(BaseModel):
     """Request payload for POST /v1/full-minute/batch."""
 
-    symbols: list[str] = Field(default_factory=list)
+    symbols: list[str] = Field(default_factory=list, max_length=6000)
 
 
 class AuthVerifyResponse(BaseModel):
@@ -64,5 +69,6 @@ class HealthResponse(BaseModel):
     """Response payload for GET /health."""
 
     status: str
+    frame_version: int
     collector: dict[str, Any]
     cache: dict[str, int]

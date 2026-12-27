@@ -232,3 +232,129 @@ def test_empty_scope_omits_scope_query_param():
         resp = client.get("/v1/auth/verify", headers={"Authorization": "Bearer k1"})
         assert resp.status_code == 200
     assert "scope=" not in seen_urls[0]
+
+
+def test_cf_connecting_ip_passthrough_and_trusted_proxy_parsing():
+    seen_headers: list[dict[str, str]] = []
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"valid": True, "result": "VALID"})
+
+    # TestClient peer is "testclient" (not in trusted_proxy_ips), so allow 127.0.0.1 / test via scope or trusted CIDR.
+    # Here we test extract_client_ip directly and via TestClient with TRUSTED_PROXY_IPS configured.
+    from starlette.requests import Request
+    from app.auth import extract_client_ip
+    from app.config import parse_trusted_proxy_networks
+
+    nets = parse_trusted_proxy_networks("10.0.0.0/8,172.16.0.0/12")
+
+    # Trusted proxy: walks XFF right-to-left skipping trusted hops
+    req_trusted = Request(
+        {
+            "type": "http",
+            "client": ("10.0.0.5", 12345),
+            "headers": [(b"x-forwarded-for", b"198.51.100.7, 203.0.113.9, 10.0.0.2")],
+        }
+    )
+    assert extract_client_ip(req_trusted, nets) == "203.0.113.9"
+
+    # Untrusted peer: ignores spoofed X-Forwarded-For and CF-Connecting-IP
+    req_untrusted = Request(
+        {
+            "type": "http",
+            "client": ("198.51.100.88", 12345),
+            "headers": [
+                (b"x-forwarded-for", b"1.2.3.4"),
+                (b"cf-connecting-ip", b"5.6.7.8"),
+            ],
+        }
+    )
+    assert extract_client_ip(req_untrusted, nets) == "198.51.100.88"
+
+    # End-to-end: CF-Connecting-IP & metadata sent to LicenseGate
+    app = create_app(
+        _make_settings(),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tencent_client=_DummyTencent(),  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    with TestClient(app, client=("10.0.0.5", 50000)) as client:
+        resp = client.post(
+            "/v1/depth5",
+            headers={
+                "Authorization": "Bearer k-ip-test",
+                "X-Forwarded-For": "203.0.113.42, 10.0.0.1",
+            },
+            json={"symbols": ["600519.SH"]},
+        )
+        assert resp.status_code == 200
+    assert seen_headers[0].get("cf-connecting-ip") == "203.0.113.42"
+    assert "metadata=%2Fv1%2Fdepth5" in seen_urls[0]
+
+
+def test_auth_cache_isolated_by_key_and_client_ip():
+    calls: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ip = request.headers.get("cf-connecting-ip")
+        calls.append(ip)
+        if ip == "203.0.113.20":
+            return httpx.Response(200, json={"valid": False, "result": "IP_LIMIT_EXCEEDED"})
+        return httpx.Response(200, json={"valid": True, "result": "VALID"})
+
+    app = create_app(
+        _make_settings(auth_cache_ttl_seconds=30.0),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tencent_client=_DummyTencent(),  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    with TestClient(app, client=("10.0.0.5", 50000)) as client:
+        # IP 1 succeeds and caches (key, ip1)
+        r1 = client.post(
+            "/v1/depth5",
+            headers={"Authorization": "Bearer shared-key", "X-Forwarded-For": "203.0.113.10"},
+            json={"symbols": ["600519.SH"]},
+        )
+        assert r1.status_code == 200
+
+        # IP 1 second call hits cache
+        r1_again = client.post(
+            "/v1/depth5",
+            headers={"Authorization": "Bearer shared-key", "X-Forwarded-For": "203.0.113.10"},
+            json={"symbols": ["600519.SH"]},
+        )
+        assert r1_again.status_code == 200
+        assert len(calls) == 1
+
+        # Same key from IP 2 MUST NOT hit IP 1's cache; LicenseGate sees IP 2 and returns 403
+        r2 = client.post(
+            "/v1/depth5",
+            headers={"Authorization": "Bearer shared-key", "X-Forwarded-For": "203.0.113.20"},
+            json={"symbols": ["600519.SH"]},
+        )
+        assert r2.status_code == 403
+        assert calls == ["203.0.113.10", "203.0.113.20"]
+
+
+def test_per_key_rpm_rate_limit():
+    secret_key = "LG-RPM-KEY-123"
+    app = create_app(
+        _make_settings(per_key_rpm=2),
+        auth_http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"valid": True, "result": "VALID"})
+            )
+        ),
+        tencent_client=_DummyTencent(),  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    headers = {"Authorization": f"Bearer {secret_key}"}
+    with TestClient(app) as client:
+        assert client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]}).status_code == 200
+        assert client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]}).status_code == 200
+        r3 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
+        assert r3.status_code == 429
+        assert secret_key not in r3.text

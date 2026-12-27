@@ -119,13 +119,86 @@ def test_full_minute_concurrent_latest_reads_without_upstream_calls():
 
         for resp in responses:
             assert resp.status_code == 200
+            assert resp.headers.get("etag") == '"v1"'
             data = resp.json()
-            assert len(data) == 2
-            assert {row["symbol"] for row in data} == {"600519.SH", "000001.SZ"}
-            assert data[0]["datetime"] == "2026-12-25T10:05:00"
+            assert data["columns"] == [
+                "symbol",
+                "datetime",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "amount",
+            ]
+            rows = data["rows"]
+            assert len(rows) == 2
+            assert {row[0] for row in rows} == {"600519.SH", "000001.SZ"}
+            assert rows[0][1] == "2026-12-25T10:05:00"
 
         # Upstream quote_batch_calls MUST still be 1 (constant 1x load)
         assert len(tc.quote_batch_calls) == 1
+
+
+def test_full_minute_etag_304_and_gzip_and_symbol_validation():
+    tc = _MockFullMinuteTencent()
+    app = create_app(
+        Settings(
+            license_gate_base_url="http://lg.local:3000",
+            license_gate_user_id="u1",
+            collector_enabled=False,
+        ),
+        auth_http_client=_valid_auth_client(),
+        tencent_client=tc,  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    headers = {"Authorization": "Bearer valid-key"}
+
+    with TestClient(app) as client:
+        # Malicious/invalid symbols must be filtered by symbols.py and never pollute universe
+        r_batch = client.post(
+            "/v1/full-minute/batch",
+            headers=headers,
+            json={"symbols": ["600519.SH", "INVALID!!", "DROP TABLE", "999999"]},
+        )
+        assert r_batch.status_code == 200
+        assert app.state.collector.universe_symbols() == ["600519.SH"]
+
+        # Poll once -> frame_version becomes 1
+        app.state.collector.poll_once()
+        r1 = client.get("/v1/full-minute/latest?count=3", headers=headers)
+        assert r1.status_code == 200
+        assert r1.headers.get("etag") == '"v1"'
+
+        # Matching If-None-Match -> 304 Not Modified with empty body
+        r_304 = client.get(
+            "/v1/full-minute/latest?count=3",
+            headers={**headers, "If-None-Match": '"v1"'},
+        )
+        assert r_304.status_code == 304
+        assert r_304.content == b""
+        assert r_304.headers.get("etag") == '"v1"'
+
+        # New poll increments frame_version -> old ETag returns 200 with v2
+        app.state.collector.poll_once()
+        r2 = client.get(
+            "/v1/full-minute/latest?count=3",
+            headers={**headers, "If-None-Match": '"v1"'},
+        )
+        assert r2.status_code == 200
+        assert r2.headers.get("etag") == '"v2"'
+
+        # Large batch response triggers GZipMiddleware (>= 1024 bytes)
+        many_symbols = [f"{600000 + i}.SH" for i in range(60)]
+        client.post("/v1/full-minute/batch", headers=headers, json={"symbols": many_symbols})
+        app.state.collector.poll_once()
+        r_gz = client.get(
+            "/v1/full-minute/latest?count=3",
+            headers={**headers, "Accept-Encoding": "gzip"},
+        )
+        assert r_gz.status_code == 200
+        assert r_gz.headers.get("content-encoding") == "gzip"
+        assert len(r_gz.json()["rows"]) == 61
 
 
 def test_full_minute_large_batch_skips_per_symbol_backfill():

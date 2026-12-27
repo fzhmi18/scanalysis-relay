@@ -46,7 +46,9 @@ def test_health_no_auth_and_no_secrets_leaked():
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "ok"
+        assert body["frame_version"] == 0
         assert set(body["cache"].keys()) == {"auth", "depth5", "minute_history_days", "minute_today"}
         assert "running" in body["collector"]
+        assert body["collector"]["frame_version"] == 0
         assert "internal-secret-host" not in resp.text
         assert "secret-admin-id" not in resp.text

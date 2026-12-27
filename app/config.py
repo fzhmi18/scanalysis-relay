@@ -1,8 +1,15 @@
 """Configuration loaded from environment variables for scanalysis-relay."""
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass
+
+DEFAULT_TRUSTED_PROXY_IPS = (
+    "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7"
+)
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def _parse_bool(value: str | None, default: bool = True) -> bool:
@@ -21,6 +28,30 @@ def _parse_float(value: str | None, default: float, minimum: float = 0.0) -> flo
         return default
 
 
+def _parse_int(value: str | None, default: int, minimum: int = 0) -> int:
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = int(value)
+        return max(minimum, parsed)
+    except ValueError:
+        return default
+
+
+def parse_trusted_proxy_networks(raw: str) -> tuple[IPNetwork, ...]:
+    """Parse comma-separated IP/CIDR entries into network objects, skipping invalid tokens."""
+    networks: list[IPNetwork] = []
+    for token in (raw or "").split(","):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(cleaned, strict=False))
+        except ValueError:
+            continue
+    return tuple(networks)
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Runtime configuration for scanalysis-relay."""
@@ -30,6 +61,8 @@ class Settings:
     license_gate_scope: str = "scanalysis"
     auth_cache_ttl_seconds: float = 30.0
     auth_timeout_seconds: float = 5.0
+    trusted_proxy_ips: str = DEFAULT_TRUSTED_PROXY_IPS
+    per_key_rpm: int = 120
     relay_universe_symbols: str = ""
     depth5_cache_ttl_seconds: float = 3.0
     minute_history_cache_ttl_seconds: float = 600.0
@@ -40,12 +73,18 @@ class Settings:
 
 def load_settings() -> Settings:
     """Load Settings from process environment variables."""
+    trusted_raw = os.getenv("TRUSTED_PROXY_IPS")
+    trusted_proxy_ips = (
+        trusted_raw.strip() if trusted_raw is not None else DEFAULT_TRUSTED_PROXY_IPS
+    )
     return Settings(
         license_gate_base_url=os.getenv("LICENSE_GATE_BASE_URL", "").strip().rstrip("/"),
         license_gate_user_id=os.getenv("LICENSE_GATE_USER_ID", "").strip(),
         license_gate_scope=os.getenv("LICENSE_GATE_SCOPE", "scanalysis").strip(),
         auth_cache_ttl_seconds=_parse_float(os.getenv("AUTH_CACHE_TTL_SECONDS"), 30.0, minimum=0.0),
         auth_timeout_seconds=_parse_float(os.getenv("AUTH_TIMEOUT_SECONDS"), 5.0, minimum=0.5),
+        trusted_proxy_ips=trusted_proxy_ips,
+        per_key_rpm=_parse_int(os.getenv("PER_KEY_RPM"), 120, minimum=0),
         relay_universe_symbols=os.getenv("RELAY_UNIVERSE_SYMBOLS", "").strip(),
         depth5_cache_ttl_seconds=_parse_float(os.getenv("DEPTH5_CACHE_TTL_SECONDS"), 3.0, minimum=0.0),
         minute_history_cache_ttl_seconds=_parse_float(

@@ -12,6 +12,7 @@ import polars as pl
 
 from .cache import format_beijing_iso, normalize_unique_symbols
 from .config import Settings
+from .schemas import MINUTE_COLUMNS
 from .sources.aggregator import SnapshotToMinuteAggregator
 from .sources.client_tencent import TencentClient
 
@@ -72,6 +73,48 @@ def df_to_bar_rows(df: pl.DataFrame) -> list[dict]:
     return rows
 
 
+def df_to_columnar(df: pl.DataFrame) -> dict[str, Any]:
+    """Convert canonical Polars minute DataFrame to compact columnar JSON."""
+    if df.is_empty():
+        return {"columns": list(MINUTE_COLUMNS), "rows": []}
+    rows: list[list[Any]] = []
+    for row in df.iter_rows(named=True):
+        amt = row["amount"]
+        rows.append(
+            [
+                row["symbol"],
+                format_beijing_iso(row["datetime"]),
+                float(row["open"]),
+                float(row["high"]),
+                float(row["low"]),
+                float(row["close"]),
+                float(row["volume"]),
+                float(amt) if amt is not None else None,
+            ]
+        )
+    return {"columns": list(MINUTE_COLUMNS), "rows": rows}
+
+
+def rows_to_columnar(bar_rows: list[dict]) -> dict[str, Any]:
+    """Convert dict bar rows to compact columnar JSON."""
+    rows: list[list[Any]] = []
+    for bar in bar_rows:
+        amt = bar.get("amount")
+        rows.append(
+            [
+                bar["symbol"],
+                bar["datetime"],
+                float(bar["open"]),
+                float(bar["high"]),
+                float(bar["low"]),
+                float(bar["close"]),
+                float(bar["volume"]),
+                float(amt) if amt is not None else None,
+            ]
+        )
+    return {"columns": list(MINUTE_COLUMNS), "rows": rows}
+
+
 class FullMinuteCollector:
     """Manages a single daemon thread polling full-market snapshots into SnapshotToMinuteAggregator."""
 
@@ -96,6 +139,7 @@ class FullMinuteCollector:
         self._state_lock = threading.Lock()
         self._last_poll_at: str | None = None
         self._last_poll_count: int = 0
+        self._frame_version: int = 0
 
     def update_universe(self, symbols: list[str]) -> list[str]:
         """Normalize and merge symbols into the server's universe pool."""
@@ -123,7 +167,13 @@ class FullMinuteCollector:
         with self._state_lock:
             self._last_poll_at = format_beijing_iso(self._now_fn())
             self._last_poll_count = len(snapshots)
+            self._frame_version += 1
         return len(snapshots)
+
+    @property
+    def frame_version(self) -> int:
+        with self._state_lock:
+            return self._frame_version
 
     def _run_loop(self) -> None:
         logger.info(
@@ -165,6 +215,11 @@ class FullMinuteCollector:
         df = self._aggregator.get_latest_df(symbols=symbols, count=count)
         return df_to_bar_rows(df)
 
+    def get_latest_columnar(self, symbols: list[str] | None = None, count: int = 3) -> dict[str, Any]:
+        """Read latest `count` bars per symbol as compact columnar JSON."""
+        df = self._aggregator.get_latest_df(symbols=symbols, count=count)
+        return df_to_columnar(df)
+
     def get_today(self, symbols: list[str] | None = None) -> list[dict]:
         """Read all today's accumulated bars directly from in-memory aggregator."""
         df = self._aggregator.get_all_today_df(symbols=symbols)
@@ -177,6 +232,7 @@ class FullMinuteCollector:
         with self._state_lock:
             last_poll_at = self._last_poll_at
             last_poll_count = self._last_poll_count
+            frame_version = self._frame_version
         return {
             "enabled": self._settings.collector_enabled,
             "running": running,
@@ -184,4 +240,5 @@ class FullMinuteCollector:
             "universe_size": u_size,
             "last_poll_at": last_poll_at,
             "last_poll_count": last_poll_count,
+            "frame_version": frame_version,
         }

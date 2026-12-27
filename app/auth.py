@@ -1,17 +1,19 @@
-"""LicenseGate authentication client with SHA-256 keyed TTL caching."""
+"""LicenseGate authentication client with real-IP extraction, rate limiting, and (key, ip) TTL cache."""
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException, Request
 
-from .config import Settings
+from .config import IPNetwork, Settings
 
 logger = logging.getLogger(__name__)
 # Prevent httpx/httpcore from logging LicenseGate URLs containing raw license keys at INFO/DEBUG.
@@ -39,8 +41,66 @@ class AuthDecision:
     message: str
 
 
-def _hash_key(license_key: str) -> str:
+def hash_key(license_key: str) -> str:
+    """Return SHA-256 hex digest of a license key."""
     return hashlib.sha256(license_key.encode("utf-8")).hexdigest()
+
+
+def _parse_ip(raw: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("[") and "]" in cleaned:
+        cleaned = cleaned[1 : cleaned.index("]")]
+    elif cleaned.count(":") == 1 and "." in cleaned:
+        # Handle IPv4:port
+        cleaned = cleaned.split(":", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    trusted_networks: tuple[IPNetwork, ...],
+) -> bool:
+    return any(ip_obj in net for net in trusted_networks)
+
+
+def extract_client_ip(request: Request, trusted_networks: tuple[IPNetwork, ...]) -> str:
+    """Extract the client's real public IP safely.
+
+    Only trusts forwarding headers (`X-Forwarded-For`, `CF-Connecting-IP`, `X-Real-IP`)
+    when the immediate TCP peer is within `trusted_networks`. Walks `X-Forwarded-For`
+    from right to left, stripping trusted proxies until the first untrusted IP.
+    """
+    peer_host = request.client.host if request.client else ""
+    peer_ip = _parse_ip(peer_host)
+    if peer_ip is None:
+        return peer_host.strip() or "unknown"
+
+    if not _is_trusted_proxy(peer_ip, trusted_networks):
+        return str(peer_ip)
+
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            hop_ip = _parse_ip(hop)
+            if hop_ip is None:
+                continue
+            if not _is_trusted_proxy(hop_ip, trusted_networks):
+                return str(hop_ip)
+
+    for header_name in ("cf-connecting-ip", "x-real-ip"):
+        candidate = _parse_ip(request.headers.get(header_name))
+        if candidate is not None and not _is_trusted_proxy(candidate, trusted_networks):
+            return str(candidate)
+
+    return str(peer_ip)
 
 
 def extract_bearer_token(request: Request) -> str:
@@ -54,8 +114,34 @@ def extract_bearer_token(request: Request) -> str:
     return parts[1].strip()
 
 
+class PerKeyRateLimiter:
+    """Thread-safe 60-second sliding-window rate limiter keyed by SHA-256 key hash."""
+
+    def __init__(self, rpm: int = 120) -> None:
+        self._rpm = max(0, rpm)
+        self._lock = threading.Lock()
+        self._windows: dict[str, deque[float]] = {}
+
+    def check_and_record(self, key_hash: str) -> None:
+        if self._rpm <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            dq = self._windows.get(key_hash)
+            if dq is None:
+                dq = deque()
+                self._windows[key_hash] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self._rpm:
+                logger.info("Per-key rate limit exceeded (key_hash=%s, rpm=%d)", key_hash[:12], self._rpm)
+                raise HTTPException(status_code=429, detail="请求频率超限，请稍后重试")
+            dq.append(now)
+
+
 class LicenseGateAuthenticator:
-    """Verifies client API keys against LicenseGate with SHA-256 TTL cache."""
+    """Verifies client API keys against LicenseGate with (key_hash, client_ip) TTL cache."""
 
     def __init__(
         self,
@@ -69,7 +155,7 @@ class LicenseGateAuthenticator:
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, AuthDecision]] = {}
+        self._cache: dict[tuple[str, str], tuple[float, AuthDecision]] = {}
 
     async def close(self) -> None:
         if self._owns_client:
@@ -87,37 +173,47 @@ class LicenseGateAuthenticator:
         with self._lock:
             self._cache.clear()
 
-    def _get_cached(self, key_hash: str) -> AuthDecision | None:
+    def _get_cached(self, cache_key: tuple[str, str]) -> AuthDecision | None:
         now = time.monotonic()
         with self._lock:
-            entry = self._cache.get(key_hash)
+            entry = self._cache.get(cache_key)
             if entry is None:
                 return None
             exp, decision = entry
             if now >= exp:
-                del self._cache[key_hash]
+                del self._cache[cache_key]
                 return None
             return decision
 
-    def _set_cached(self, key_hash: str, decision: AuthDecision) -> None:
+    def _set_cached(self, cache_key: tuple[str, str], decision: AuthDecision) -> None:
         ttl = self._settings.auth_cache_ttl_seconds
         if ttl <= 0:
             return
         with self._lock:
-            self._cache[key_hash] = (time.monotonic() + ttl, decision)
+            self._cache[cache_key] = (time.monotonic() + ttl, decision)
 
-    async def verify(self, license_key: str, *, bypass_cache: bool = False) -> AuthDecision:
+    async def verify(
+        self,
+        license_key: str,
+        *,
+        client_ip: str = "unknown",
+        endpoint: str = "",
+        bypass_cache: bool = False,
+    ) -> AuthDecision:
         """Verify license_key with LicenseGate.
 
         - `bypass_cache=True` forces a live check and does not read/write the auth cache.
+        - Caches explicit business outcomes by `(sha256(key), client_ip)` for `AUTH_CACHE_TTL_SECONDS`.
+        - Forwards `client_ip` in `CF-Connecting-IP` and `endpoint` in `metadata`.
         - Network/upstream errors are never cached and fail-closed with HTTP 503.
         - Never logs or echoes the raw `license_key`.
         """
-        key_hash = _hash_key(license_key)
+        key_hash = hash_key(license_key)
         key_tag = key_hash[:12]
+        cache_key = (key_hash, client_ip)
 
         if not bypass_cache and self._settings.auth_cache_ttl_seconds > 0:
-            cached = self._get_cached(key_hash)
+            cached = self._get_cached(cache_key)
             if cached is not None:
                 if not cached.valid:
                     raise HTTPException(status_code=cached.status_code, detail=cached.message)
@@ -133,21 +229,29 @@ class LicenseGateAuthenticator:
         params: dict[str, str] = {}
         if self._settings.license_gate_scope:
             params["scope"] = self._settings.license_gate_scope
+        if endpoint:
+            params["metadata"] = endpoint
+
+        headers: dict[str, str] = {}
+        if client_ip and client_ip != "unknown":
+            headers["CF-Connecting-IP"] = client_ip
 
         try:
-            resp = await self._client.get(url, params=params)
+            resp = await self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as exc:
             logger.warning(
-                "LicenseGate request failed (key_hash=%s, error=%s)",
+                "LicenseGate request failed (key_hash=%s, ip=%s, error=%s)",
                 key_tag,
+                client_ip,
                 type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="鉴权服务暂不可用，请稍后重试") from None
 
         if resp.status_code != 200:
             logger.warning(
-                "LicenseGate unexpected HTTP status (key_hash=%s, status=%d)",
+                "LicenseGate unexpected HTTP status (key_hash=%s, ip=%s, status=%d)",
                 key_tag,
+                client_ip,
                 resp.status_code,
             )
             raise HTTPException(status_code=503, detail="鉴权服务返回异常状态，请稍后重试")
@@ -155,11 +259,15 @@ class LicenseGateAuthenticator:
         try:
             payload = resp.json()
         except ValueError:
-            logger.warning("LicenseGate returned invalid JSON (key_hash=%s)", key_tag)
+            logger.warning("LicenseGate returned invalid JSON (key_hash=%s, ip=%s)", key_tag, client_ip)
             raise HTTPException(status_code=503, detail="鉴权服务响应格式异常") from None
 
         if not isinstance(payload, dict) or "result" not in payload or "valid" not in payload:
-            logger.warning("LicenseGate returned unexpected payload shape (key_hash=%s)", key_tag)
+            logger.warning(
+                "LicenseGate returned unexpected payload shape (key_hash=%s, ip=%s)",
+                key_tag,
+                client_ip,
+            )
             raise HTTPException(status_code=503, detail="鉴权服务响应字段缺失")
 
         raw_result = str(payload.get("result") or "").strip()
@@ -184,12 +292,13 @@ class LicenseGateAuthenticator:
             )
 
         if not bypass_cache:
-            self._set_cached(key_hash, decision)
+            self._set_cached(cache_key, decision)
 
         if not decision.valid:
             logger.info(
-                "LicenseGate denied request (key_hash=%s, result=%s, status=%d)",
+                "LicenseGate denied request (key_hash=%s, ip=%s, result=%s, status=%d)",
                 key_tag,
+                client_ip,
                 decision.result,
                 decision.status_code,
             )

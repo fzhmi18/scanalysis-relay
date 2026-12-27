@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
@@ -129,18 +130,35 @@ def test_minute_layered_cache_and_merge_priority(monkeypatch: pytest.MonkeyPatch
         # First call: fetches both Sina history and Tencent today
         r1 = client.post("/v1/minute", headers=headers, json={"symbols": ["600519.SH"]})
         assert r1.status_code == 200
-        rows = r1.json()
+        payload = r1.json()
+        assert payload["columns"] == [
+            "symbol",
+            "datetime",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "amount",
+        ]
+        rows = payload["rows"]
         assert len(rows) == 3
         assert len(sina.calls) == 1
         assert len(tencent.calls) == 1
 
         # Verify Beijing naive ISO string format & Tencent priority on overlapping bar
-        assert rows[0]["datetime"] == f"{yesterday_bj:%Y-%m-%d}T14:59:00"
-        assert rows[0]["amount"] is None
-        assert rows[1]["datetime"] == f"{today_bj:%Y-%m-%d}T09:31:00"
-        assert rows[1]["close"] == 1506.0
-        assert rows[1]["volume"] == 88.0
-        assert rows[1]["amount"] == 13200000.0
+        col_idx = {name: i for i, name in enumerate(payload["columns"])}
+        assert rows[0][col_idx["datetime"]] == f"{yesterday_bj:%Y-%m-%d}T14:59:00"
+        assert rows[0][col_idx["amount"]] is None
+        assert rows[1][col_idx["datetime"]] == f"{today_bj:%Y-%m-%d}T09:31:00"
+        assert rows[1][col_idx["close"]] == 1506.0
+        assert rows[1][col_idx["volume"]] == 88.0
+        assert rows[1][col_idx["amount"]] == 13200000.0
+
+        # Verify columnar JSON parses cleanly into Polars DataFrame
+        df = pl.DataFrame(rows, schema=payload["columns"], orient="row")
+        assert df.height == 3
+        assert df["close"].to_list() == [1501.0, 1506.0, 1507.0]
 
         # Second call within 15s: both caches hit (0 additional upstream calls)
         now_mono[0] += 5.0
@@ -210,9 +228,10 @@ def test_minute_time_range_cropping_and_limit():
             },
         )
         assert r.status_code == 200
-        rows = r.json()
+        payload = r.json()
+        rows = payload["rows"]
         assert len(rows) == 1
-        assert rows[0]["datetime"] == f"{today_bj:%Y-%m-%d}T09:35:00"
+        assert rows[0][1] == f"{today_bj:%Y-%m-%d}T09:35:00"
 
         # > 50 symbols rejected with 422
         r_too_many = client.post(

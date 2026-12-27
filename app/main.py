@@ -4,19 +4,34 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 
-from .auth import AuthDecision, LicenseGateAuthenticator, extract_bearer_token
-from .cache import Depth5Cache, MinuteCache, format_beijing_iso, to_beijing_naive
-from .collector import FullMinuteCollector
-from .config import Settings, load_settings
+from .auth import (
+    AuthDecision,
+    LicenseGateAuthenticator,
+    PerKeyRateLimiter,
+    extract_bearer_token,
+    extract_client_ip,
+    hash_key,
+)
+from .cache import (
+    Depth5Cache,
+    MinuteCache,
+    format_beijing_iso,
+    normalize_unique_symbols,
+    to_beijing_naive,
+)
+from .collector import FullMinuteCollector, rows_to_columnar
+from .config import Settings, load_settings, parse_trusted_proxy_networks
 from .schemas import (
     AuthVerifyResponse,
+    ColumnarMinuteResponse,
     Depth5Request,
     FullMinuteBatchRequest,
     HealthResponse,
-    MinuteBarOut,
     MinuteRequest,
 )
 from .sources.aggregator import SnapshotToMinuteAggregator
@@ -24,6 +39,24 @@ from .sources.client_sina import SinaClient
 from .sources.client_tencent import TencentClient
 
 _SMALL_BATCH_BACKFILL_LIMIT = 200
+
+
+def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
+    """Return True if an If-None-Match header matches `current_etag`."""
+    if not if_none_match:
+        return False
+    stripped_current = current_etag.strip('"')
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == current_etag or token.strip('"') == stripped_current:
+            return True
+    return False
 
 
 def create_app(
@@ -36,6 +69,8 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the scanalysis-relay FastAPI application."""
     cfg = settings or load_settings()
+    trusted_networks = parse_trusted_proxy_networks(cfg.trusted_proxy_ips)
+    rate_limiter = PerKeyRateLimiter(rpm=cfg.per_key_rpm)
     authenticator = LicenseGateAuthenticator(cfg, http_client=auth_http_client)
     owns_tencent = tencent_client is None
     owns_sina = sina_client is None
@@ -70,9 +105,11 @@ def create_app(
         redoc_url=None,
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     app.state.settings = cfg
     app.state.authenticator = authenticator
+    app.state.rate_limiter = rate_limiter
     app.state.depth5_cache = depth5_cache
     app.state.minute_cache = minute_cache
     app.state.collector = collector
@@ -80,13 +117,21 @@ def create_app(
 
     async def require_auth(request: Request) -> AuthDecision:
         token = extract_bearer_token(request)
-        return await authenticator.verify(token, bypass_cache=False)
+        rate_limiter.check_and_record(hash_key(token))
+        client_ip = extract_client_ip(request, trusted_networks)
+        return await authenticator.verify(
+            token,
+            client_ip=client_ip,
+            endpoint=request.url.path,
+            bypass_cache=False,
+        )
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         m_stats = minute_cache.stats()
         return HealthResponse(
             status="ok",
+            frame_version=collector.frame_version,
             collector=collector.status(),
             cache={
                 "auth": authenticator.cache_size(),
@@ -99,7 +144,14 @@ def create_app(
     @app.get("/v1/auth/verify", response_model=AuthVerifyResponse)
     async def verify_auth(request: Request) -> AuthVerifyResponse:
         token = extract_bearer_token(request)
-        decision = await authenticator.verify(token, bypass_cache=True)
+        rate_limiter.check_and_record(hash_key(token))
+        client_ip = extract_client_ip(request, trusted_networks)
+        decision = await authenticator.verify(
+            token,
+            client_ip=client_ip,
+            endpoint=request.url.path,
+            bypass_cache=True,
+        )
         return AuthVerifyResponse(
             valid=decision.valid,
             result=decision.result,
@@ -117,12 +169,12 @@ def create_app(
             tc.fetch_depth_batch,
         )
 
-    @app.post("/v1/minute", response_model=list[MinuteBarOut])
+    @app.post("/v1/minute", response_model=ColumnarMinuteResponse)
     async def post_minute(
         payload: MinuteRequest,
         _auth: AuthDecision = Depends(require_auth),
-    ) -> list[dict]:
-        return await run_in_threadpool(
+    ) -> dict:
+        rows = await run_in_threadpool(
             minute_cache.get_minute_bars,
             payload.symbols,
             payload.start_time,
@@ -131,21 +183,22 @@ def create_app(
             sc.fetch_minute_history,
             tc.fetch_intraday_minute,
         )
+        return rows_to_columnar(rows)
 
-    @app.post("/v1/full-minute/batch", response_model=list[MinuteBarOut])
+    @app.post("/v1/full-minute/batch", response_model=ColumnarMinuteResponse)
     async def post_full_minute_batch(
         payload: FullMinuteBatchRequest,
         _auth: AuthDecision = Depends(require_auth),
-    ) -> list[dict]:
+    ) -> dict:
         norm_symbols = collector.update_universe(payload.symbols)
         if not norm_symbols:
-            return []
+            return rows_to_columnar([])
 
         agg_rows = collector.get_today(norm_symbols)
         if len(norm_symbols) > _SMALL_BATCH_BACKFILL_LIMIT:
-            return agg_rows
+            return rows_to_columnar(agg_rows)
 
-        def _supplement_small_batch() -> list[dict]:
+        def _supplement_small_batch() -> dict:
             merged: dict[tuple[str, str], dict] = {}
             for sym in norm_symbols:
                 for bar in minute_cache.get_today_bars(sym, "stock", tc.fetch_intraday_minute):
@@ -164,16 +217,33 @@ def create_app(
                     }
             for row in agg_rows:
                 merged[(row["symbol"], row["datetime"])] = row
-            return [merged[k] for k in sorted(merged.keys())]
+            return rows_to_columnar([merged[k] for k in sorted(merged.keys())])
 
         return await run_in_threadpool(_supplement_small_batch)
 
-    @app.get("/v1/full-minute/latest", response_model=list[MinuteBarOut])
+    @app.get("/v1/full-minute/latest", response_model=ColumnarMinuteResponse)
     async def get_full_minute_latest(
+        request: Request,
         count: int = Query(3, ge=1, le=240),
+        symbols: str | None = Query(None),
         _auth: AuthDecision = Depends(require_auth),
-    ) -> list[dict]:
-        return collector.get_latest(count=count)
+    ) -> Response:
+        etag = f'"v{collector.frame_version}"'
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag})
+
+        norm_symbols: list[str] | None = None
+        if symbols:
+            raw_list = [tok.strip() for tok in symbols.split(",") if tok.strip()]
+            norm_symbols = normalize_unique_symbols(raw_list, asset_type="stock")
+            if not norm_symbols:
+                return JSONResponse(
+                    content={"columns": ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"], "rows": []},
+                    headers={"ETag": etag},
+                )
+
+        payload = collector.get_latest_columnar(symbols=norm_symbols, count=count)
+        return JSONResponse(content=payload, headers={"ETag": etag})
 
     return app
 
