@@ -1,0 +1,40 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# 行情中转公网入口：透明传递真实客户端 IP 至 scanalysis-relay:8080
+{$QUOTE_DOMAIN} {
+	encode gzip zstd
+
+	reverse_proxy scanalysis-relay:8080 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+# 管理员发 Key 后台：前端走 license-gate-web:5000，/api/* 内部反代至 license-gate-api:3000
+{$ADMIN_DOMAIN} {
+	encode gzip zstd
+
+	# 可选加固 1：IP 白名单（取消注释并替换为运维公网 IP / CIDR）
+	# @blocked not remote_ip 203.0.113.10/32 198.51.100.0/24
+	# respond @blocked 403
+
+	# 可选加固 2：BasicAuth（使用 `caddy hash-password` 生成哈希后取消注释）
+	# basic_auth {
+	#     admin $2a$14$REPLACE_WITH_BCRYPT_HASH
+	# }
+
+	handle_path /api/* {
+		reverse_proxy license-gate-api:3000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	handle {
+		reverse_proxy license-gate-web:5000
+	}
+}

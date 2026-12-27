@@ -1,0 +1,104 @@
+services:
+  db:
+    image: mysql:9.0.1
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - license_gate_db_data_local:/var/lib/mysql
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+
+  license-gate-api:
+    build:
+      context: ../license-gate-main/backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: >
+      sh -c "npm run prisma-up && npm run prisma-gen && npm run start"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@db:3306/${MYSQL_DATABASE}"
+      NODE_ENV: ${LICENSE_GATE_NODE_ENV:-development}
+      HEX_USER_ID_OFFSET: ${HEX_USER_ID_OFFSET:-0}
+      PORT: 3000
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USERNAME: ${SMTP_USERNAME}
+      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      SMTP_SENDER: ${SMTP_SENDER}
+      JWT_SECRET: ${JWT_SECRET}
+      RECAPTCHA_SECRET_KEY: ${RECAPTCHA_SECRET_KEY:-unused}
+      SIGN_IN_URL: ${PUBLIC_FRONTEND_URL}/auth/login
+      RESET_PASSWORD_URL: ${PUBLIC_FRONTEND_URL}/auth/password
+      CORS_ORIGIN: ${PUBLIC_FRONTEND_URL}
+      GOOGLE_AUTH_CLIENT_ID: ${PUBLIC_GOOGLE_AUTH_CLIENT_ID:-none}
+      DISABLE_RECAPTCHA: ${PUBLIC_DISABLE_RECAPTCHA:-true}
+      DISABLE_SIGN_UP: ${PUBLIC_DISABLE_SIGN_UP:-false}
+    networks:
+      - internal
+
+  license-gate-web:
+    build:
+      context: ../license-gate-main
+      dockerfile: ./frontend/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ./nginx.local.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - license-gate-api
+    networks:
+      - internal
+
+  scanalysis-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "0.0.0.0:8080:8080"
+    depends_on:
+      - license-gate-api
+    environment:
+      LICENSE_GATE_BASE_URL: http://license-gate-api:3000
+      LICENSE_GATE_USER_ID: ${LICENSE_GATE_USER_ID}
+      LICENSE_GATE_SCOPE: ${LICENSE_GATE_SCOPE:-scanalysis}
+      AUTH_CACHE_TTL_SECONDS: ${AUTH_CACHE_TTL_SECONDS:-30}
+      AUTH_TIMEOUT_SECONDS: ${AUTH_TIMEOUT_SECONDS:-5}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7}
+      PER_KEY_RPM: ${PER_KEY_RPM:-120}
+      DEPTH5_CACHE_TTL_SECONDS: ${DEPTH5_CACHE_TTL_SECONDS:-3}
+      MINUTE_HISTORY_CACHE_TTL_SECONDS: ${MINUTE_HISTORY_CACHE_TTL_SECONDS:-600}
+      MINUTE_TODAY_CACHE_TTL_SECONDS: ${MINUTE_TODAY_CACHE_TTL_SECONDS:-15}
+      COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-8}
+      COLLECTOR_ENABLED: ${COLLECTOR_ENABLED:-true}
+      RELAY_UNIVERSE_SYMBOLS: ${RELAY_UNIVERSE_SYMBOLS:-}
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  license_gate_db_data_local:
+
+networks:
+  internal:
+    driver: bridge
