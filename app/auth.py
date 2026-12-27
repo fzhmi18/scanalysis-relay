@@ -39,6 +39,16 @@ class AuthDecision:
     result: str
     status_code: int
     message: str
+    expires_at: str | None = None
+
+
+def _extract_expires_at(payload: dict[str, object]) -> str | None:
+    """Extract normalized ISO-8601 expirationDate string from LicenseGate payload."""
+    raw = payload.get("expirationDate")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    return None
 
 
 def hash_key(license_key: str) -> str:
@@ -305,6 +315,7 @@ class LicenseGateAuthenticator:
                 result="VALID",
                 status_code=200,
                 message="API Key 校验通过",
+                expires_at=_extract_expires_at(payload),
             )
         else:
             status_code, message = _RESULT_MAP.get(raw_result, (403, "API Key 校验未通过"))

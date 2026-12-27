@@ -168,6 +168,7 @@ def create_app(
             valid=decision.valid,
             result=decision.result,
             message=decision.message,
+            expires_at=decision.expires_at,
         )
 
     @app.post("/v1/depth5")

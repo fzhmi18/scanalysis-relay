@@ -63,6 +63,7 @@ class AuthVerifyResponse(BaseModel):
     valid: bool
     result: str
     message: str
+    expires_at: str | None = None
 
 
 class HealthResponse(BaseModel):

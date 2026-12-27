@@ -398,3 +398,93 @@ def test_auth_cache_and_rate_limiter_enforce_max_entries(monkeypatch: pytest.Mon
     now[0] += 31.0
     auth._set_cached(("fresh_hash", "1.2.3.4"), decision)
     assert len(auth._cache) == 1
+
+
+@pytest.mark.parametrize(
+    ("upstream_payload", "expected_expires_at"),
+    [
+        (
+            {"valid": True, "result": "VALID", "expirationDate": "2026-12-31T23:59:59.000Z"},
+            "2026-12-31T23:59:59.000Z",
+        ),
+        (
+            {"valid": True, "result": "VALID", "expirationDate": None},
+            None,
+        ),
+        (
+            {"valid": True, "result": "VALID"},
+            None,
+        ),
+        (
+            {"valid": True, "result": "VALID", "expirationDate": "   "},
+            None,
+        ),
+        (
+            {"valid": True, "result": "VALID", "expirationDate": 1735689599},
+            None,
+        ),
+    ],
+)
+def test_verify_exposes_expires_at_explicitly(
+    upstream_payload: dict[str, Any],
+    expected_expires_at: str | None,
+    caplog: pytest.LogCaptureFixture,
+):
+    secret_key = "LG-EXPIRY-KEY-4242"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=upstream_payload)
+
+    app = create_app(
+        _make_settings(),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tencent_client=_DummyTencent(),  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app) as client:
+            resp = client.get(
+                "/v1/auth/verify",
+                headers={"Authorization": f"Bearer {secret_key}"},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert "expires_at" in body
+            assert body == {
+                "valid": True,
+                "result": "VALID",
+                "message": "API Key 校验通过",
+                "expires_at": expected_expires_at,
+            }
+            if expected_expires_at is None:
+                assert '"expires_at":null' in resp.text.replace(" ", "")
+            assert secret_key not in resp.text
+
+    for record in caplog.records:
+        assert secret_key not in record.getMessage()
+
+
+def test_verify_non_200_error_shape_unchanged_even_with_expiration_date():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "valid": False,
+                "result": "EXPIRED",
+                "expirationDate": "2025-01-01T00:00:00.000Z",
+            },
+        )
+
+    app = create_app(
+        _make_settings(),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tencent_client=_DummyTencent(),  # type: ignore[arg-type]
+        sina_client=_DummySina(),  # type: ignore[arg-type]
+    )
+    with TestClient(app) as client:
+        resp = client.get(
+            "/v1/auth/verify",
+            headers={"Authorization": "Bearer expired-key-001"},
+        )
+        assert resp.status_code == 403
+        assert resp.json() == {"detail": "API Key 已过期"}
