@@ -52,6 +52,7 @@
 - `MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD`、`JWT_SECRET`（强随机密码/密钥）
 - `SMTP_*`（真实可用的发信 SMTP 配置）
 - `PUBLIC_DISABLE_RECAPTCHA=true`、`PUBLIC_DISABLE_SIGN_UP=false`（首次注册阶段）
+- `RELAY_UNIVERSE_SYMBOLS=/app/universe.txt`（可选，导出全市场标的清单每行一个代码或逗号分隔并挂载至容器，如 `-v ./universe.txt:/app/universe.txt:ro`）
 
 同步 `.env` 到 `../license-gate-main/.env` 后启动：
 

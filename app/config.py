@@ -62,7 +62,7 @@ class Settings:
     auth_cache_ttl_seconds: float = 30.0
     auth_timeout_seconds: float = 5.0
     trusted_proxy_ips: str = DEFAULT_TRUSTED_PROXY_IPS
-    per_key_rpm: int = 120
+    per_key_rpm: int = 300
     relay_universe_symbols: str = ""
     depth5_cache_ttl_seconds: float = 3.0
     minute_history_cache_ttl_seconds: float = 600.0
@@ -84,7 +84,7 @@ def load_settings() -> Settings:
         auth_cache_ttl_seconds=_parse_float(os.getenv("AUTH_CACHE_TTL_SECONDS"), 30.0, minimum=0.0),
         auth_timeout_seconds=_parse_float(os.getenv("AUTH_TIMEOUT_SECONDS"), 5.0, minimum=0.5),
         trusted_proxy_ips=trusted_proxy_ips,
-        per_key_rpm=_parse_int(os.getenv("PER_KEY_RPM"), 120, minimum=0),
+        per_key_rpm=_parse_int(os.getenv("PER_KEY_RPM"), 300, minimum=0),
         relay_universe_symbols=os.getenv("RELAY_UNIVERSE_SYMBOLS", "").strip(),
         depth5_cache_ttl_seconds=_parse_float(os.getenv("DEPTH5_CACHE_TTL_SECONDS"), 3.0, minimum=0.0),
         minute_history_cache_ttl_seconds=_parse_float(

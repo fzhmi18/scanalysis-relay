@@ -6,7 +6,7 @@ import ipaddress
 import logging
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -117,10 +117,11 @@ def extract_bearer_token(request: Request) -> str:
 class PerKeyRateLimiter:
     """Thread-safe 60-second sliding-window rate limiter keyed by SHA-256 key hash."""
 
-    def __init__(self, rpm: int = 120) -> None:
+    def __init__(self, rpm: int = 300, max_entries: int = 10000) -> None:
         self._rpm = max(0, rpm)
+        self._max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._windows: dict[str, deque[float]] = {}
+        self._windows: OrderedDict[str, deque[float]] = OrderedDict()
 
     def check_and_record(self, key_hash: str) -> None:
         if self._rpm <= 0:
@@ -130,8 +131,19 @@ class PerKeyRateLimiter:
         with self._lock:
             dq = self._windows.get(key_hash)
             if dq is None:
+                if len(self._windows) >= self._max_entries:
+                    expired_keys = [
+                        k for k, win in self._windows.items()
+                        if not win or win[-1] <= cutoff
+                    ]
+                    for k in expired_keys:
+                        del self._windows[k]
+                    while len(self._windows) >= self._max_entries:
+                        self._windows.popitem(last=False)
                 dq = deque()
                 self._windows[key_hash] = dq
+            else:
+                self._windows.move_to_end(key_hash)
             while dq and dq[0] <= cutoff:
                 dq.popleft()
             if len(dq) >= self._rpm:
@@ -147,6 +159,7 @@ class LicenseGateAuthenticator:
         self,
         settings: Settings,
         http_client: httpx.AsyncClient | None = None,
+        max_entries: int = 10000,
     ) -> None:
         self._settings = settings
         self._owns_client = http_client is None
@@ -154,8 +167,9 @@ class LicenseGateAuthenticator:
             timeout=settings.auth_timeout_seconds,
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
+        self._max_entries = max(1, max_entries)
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, str], tuple[float, AuthDecision]] = {}
+        self._cache: OrderedDict[tuple[str, str], tuple[float, AuthDecision]] = OrderedDict()
 
     async def close(self) -> None:
         if self._owns_client:
@@ -183,14 +197,26 @@ class LicenseGateAuthenticator:
             if now >= exp:
                 del self._cache[cache_key]
                 return None
+            self._cache.move_to_end(cache_key)
             return decision
 
     def _set_cached(self, cache_key: tuple[str, str], decision: AuthDecision) -> None:
         ttl = self._settings.auth_cache_ttl_seconds
         if ttl <= 0:
             return
+        now = time.monotonic()
         with self._lock:
-            self._cache[cache_key] = (time.monotonic() + ttl, decision)
+            if cache_key in self._cache:
+                self._cache[cache_key] = (now + ttl, decision)
+                self._cache.move_to_end(cache_key)
+                return
+            if len(self._cache) >= self._max_entries:
+                expired_keys = [k for k, (exp, _) in self._cache.items() if exp <= now]
+                for k in expired_keys:
+                    del self._cache[k]
+                while len(self._cache) >= self._max_entries:
+                    self._cache.popitem(last=False)
+            self._cache[cache_key] = (now + ttl, decision)
 
     async def verify(
         self,

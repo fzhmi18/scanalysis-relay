@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
+import logging
 
 import httpx
 from fastapi import Depends, FastAPI, Query, Request, Response
@@ -37,7 +39,9 @@ from .schemas import (
 from .sources.aggregator import SnapshotToMinuteAggregator
 from .sources.client_sina import SinaClient
 from .sources.client_tencent import TencentClient
+from .sources.errors import ProviderRequestError
 
+logger = logging.getLogger(__name__)
 _SMALL_BATCH_BACKFILL_LIMIT = 200
 
 
@@ -114,6 +118,14 @@ def create_app(
     app.state.minute_cache = minute_cache
     app.state.collector = collector
     app.state.aggregator = agg
+
+    @app.exception_handler(ProviderRequestError)
+    async def handle_provider_request_error(_request: Request, exc: ProviderRequestError) -> JSONResponse:
+        logger.warning("Upstream provider request failed: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "上游行情服务暂时不可用，请稍后重试"},
+        )
 
     async def require_auth(request: Request) -> AuthDecision:
         token = extract_bearer_token(request)
@@ -228,19 +240,23 @@ def create_app(
         symbols: str | None = Query(None),
         _auth: AuthDecision = Depends(require_auth),
     ) -> Response:
-        etag = f'"v{collector.frame_version}"'
-        if _etag_matches(request.headers.get("if-none-match"), etag):
-            return Response(status_code=304, headers={"ETag": etag})
-
         norm_symbols: list[str] | None = None
         if symbols:
             raw_list = [tok.strip() for tok in symbols.split(",") if tok.strip()]
             norm_symbols = normalize_unique_symbols(raw_list, asset_type="stock")
-            if not norm_symbols:
-                return JSONResponse(
-                    content={"columns": ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"], "rows": []},
-                    headers={"ETag": etag},
-                )
+
+        sorted_symbols = sorted(norm_symbols) if norm_symbols is not None else None
+        q_key = f"{count}:{','.join(sorted_symbols) if sorted_symbols is not None else '*'}"
+        qhash = hashlib.sha256(q_key.encode("utf-8")).hexdigest()[:8]
+        etag = f'"v{collector.boot_id}-{collector.frame_version}-{qhash}"'
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag})
+
+        if norm_symbols is not None and not norm_symbols:
+            return JSONResponse(
+                content={"columns": ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"], "rows": []},
+                headers={"ETag": etag},
+            )
 
         payload = collector.get_latest_columnar(symbols=norm_symbols, count=count)
         return JSONResponse(content=payload, headers={"ETag": etag})

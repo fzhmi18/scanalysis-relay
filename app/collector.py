@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 from collections.abc import Callable
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -22,14 +23,16 @@ _BJ_TZ = timezone(timedelta(hours=8))
 
 
 def is_continuous_trading(now_bj: datetime | None = None) -> bool:
-    """Return True if Beijing time is within A-share continuous bidding hours (09:30-11:30 / 13:00-15:00)."""
+    """Return True if Beijing time is within A-share collector polling window (09:24:00-11:31:00 / 12:59:00-15:01:00)."""
     dt = now_bj or datetime.now(_BJ_TZ)
     if dt.tzinfo is not None:
         dt = dt.astimezone(_BJ_TZ)
     if dt.weekday() >= 5:
         return False
     t = dt.time()
-    return (dt_time(9, 30) <= t <= dt_time(11, 30)) or (dt_time(13, 0) <= t <= dt_time(15, 0))
+    return (dt_time(9, 24, 0) <= t <= dt_time(11, 31, 0)) or (
+        dt_time(12, 59, 0) <= t <= dt_time(15, 1, 0)
+    )
 
 
 def _load_universe_file(path_str: str) -> list[str]:
@@ -40,7 +43,7 @@ def _load_universe_file(path_str: str) -> list[str]:
         logger.warning("RELAY_UNIVERSE_SYMBOLS file not found: %s", path_str)
         return []
     raw_tokens: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         cleaned = line.split("#", 1)[0].strip()
         if not cleaned:
             continue
@@ -137,9 +140,14 @@ class FullMinuteCollector:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
+        self._boot_id: str = secrets.token_hex(4)
         self._last_poll_at: str | None = None
         self._last_poll_count: int = 0
         self._frame_version: int = 0
+
+    @property
+    def boot_id(self) -> str:
+        return self._boot_id
 
     def update_universe(self, symbols: list[str]) -> list[str]:
         """Normalize and merge symbols into the server's universe pool."""

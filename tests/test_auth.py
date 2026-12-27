@@ -358,3 +358,43 @@ def test_per_key_rpm_rate_limit():
         r3 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
         assert r3.status_code == 429
         assert secret_key not in r3.text
+
+
+def test_auth_cache_and_rate_limiter_enforce_max_entries(monkeypatch: pytest.MonkeyPatch):
+    from app.auth import AuthDecision, LicenseGateAuthenticator, PerKeyRateLimiter
+
+    now = [1000.0]
+    monkeypatch.setattr("app.auth.time.monotonic", lambda: now[0])
+
+    # Default max_entries is 10000 and default per_key_rpm is 300
+    default_settings = Settings()
+    assert default_settings.per_key_rpm == 300
+
+    limiter = PerKeyRateLimiter(rpm=10, max_entries=50)
+    assert limiter._max_entries == 50
+    for i in range(200):
+        limiter.check_and_record(f"fake_key_{i}")
+    assert len(limiter._windows) <= 50
+
+    # Expired windows are purged before evicting active ones
+    now[0] += 61.0
+    for i in range(200, 210):
+        limiter.check_and_record(f"fake_key_{i}")
+    assert len(limiter._windows) == 10
+
+    auth = LicenseGateAuthenticator(
+        _make_settings(auth_cache_ttl_seconds=30.0),
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"valid": True, "result": "VALID"}))
+        ),
+        max_entries=50,
+    )
+    decision = AuthDecision(valid=True, result="VALID", status_code=200, message="ok")
+    for i in range(200):
+        auth._set_cached((f"hash_{i}", "1.2.3.4"), decision)
+    assert len(auth._cache) <= 50
+
+    # Expired cache entries are purged first when capacity is reached
+    now[0] += 31.0
+    auth._set_cached(("fresh_hash", "1.2.3.4"), decision)
+    assert len(auth._cache) == 1
