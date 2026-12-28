@@ -141,7 +141,15 @@ def run_warmup(
         tdxc = TdxClient(hosts_raw=cfg.tdx_hosts, timeout=cfg.upstream_timeout_seconds)
         emc = EastmoneyClient(timeout=cfg.upstream_timeout_seconds)
         fin_svc = financial_service or FinancialService(store, tdxc, emc, breaker)
-        adj_svc = adj_service or AdjFactorService(store, tdxc, emc, breaker, tencent_client=tc, sina_client=sc)
+        adj_svc = adj_service or AdjFactorService(
+            store,
+            tdxc,
+            emc,
+            breaker,
+            tencent_client=tc,
+            sina_client=sc,
+            daily_bar_sources=cfg.adj_daily_bar_sources,
+        )
         day_svc = daily_service or DailyService(store, tc, tdxc, emc, breaker)
         resolver = universe_resolver or UniverseResolver(cfg, store, emc, tdxc)
     else:
@@ -216,7 +224,7 @@ def run_warmup(
                         cached_etf_universe = resolver.discover_etf_universe()
                     if not cached_etf_universe:
                         raise RuntimeError("Discovered ETF universe is empty")
-                    res = adj_svc.refresh_etf(cached_etf_universe)
+                    res = adj_svc.refresh_etf(cached_etf_universe, force=force) if force else adj_svc.refresh_etf(cached_etf_universe)
                     elapsed = time.monotonic() - t0
                     summary["adj_etf"] = {
                         "status": "ok",
@@ -250,7 +258,7 @@ def run_warmup(
                         cached_stock_universe = resolver.discover_stock_universe()
                     if not cached_stock_universe:
                         raise RuntimeError("Discovered stock universe is empty")
-                    res = adj_svc.refresh_stock(cached_stock_universe)
+                    res = adj_svc.refresh_stock(cached_stock_universe, force=force) if force else adj_svc.refresh_stock(cached_stock_universe)
                     elapsed = time.monotonic() - t0
                     summary["adj_stock"] = {
                         "status": "ok",

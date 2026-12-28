@@ -580,6 +580,13 @@ class EastmoneyClient:
             )
             resp.raise_for_status()
             payload = resp.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            raise ProviderRequestError(
+                f"Eastmoney daily kline failed for {std}: {exc}",
+                status_code=status_code,
+                permanent=(status_code == 501),
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise ProviderRequestError(f"Eastmoney daily kline failed for {std}: {exc}") from exc
 

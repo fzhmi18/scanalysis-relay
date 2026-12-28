@@ -160,6 +160,8 @@ class AtomicParquetStore:
         source: str,
         symbol_col: str = "symbol",
         min_symbol_ratio: float = 0.80,
+        min_row_ratio: float | None = None,
+        force: bool = False,
         allow_empty: bool = False,
         validator: Callable[[pl.DataFrame, pl.DataFrame | None], None] | None = None,
     ) -> PublishResult:
@@ -177,13 +179,30 @@ class AtomicParquetStore:
                 if symbol_col in clean_df.columns and not clean_df.is_empty()
                 else 0
             )
-            if prev_df is not None and not prev_df.is_empty() and symbol_col in prev_df.columns:
-                prev_symbols = prev_df.select(pl.col(symbol_col).n_unique()).item()
-                if prev_symbols > 0 and new_symbols < int(prev_symbols * min_symbol_ratio):
-                    raise QualityGateError(
-                        f"[{name}] 标的数骤降 ({new_symbols} < {prev_symbols} * {min_symbol_ratio:.2f})，"
-                        f"保留上一版有效缓存 (source={source})"
-                    )
+            if prev_df is not None and not prev_df.is_empty():
+                if symbol_col in prev_df.columns:
+                    prev_symbols = prev_df.select(pl.col(symbol_col).n_unique()).item()
+                    if prev_symbols > 0 and new_symbols < int(prev_symbols * min_symbol_ratio):
+                        msg = (
+                            f"[{name}] 标的数骤降 ({new_symbols} < {prev_symbols} * {min_symbol_ratio:.2f})，"
+                            f"保留上一版有效缓存 (source={source})"
+                        )
+                        if force:
+                            logger.warning("%s -- 已由 force=True 显式放行覆盖", msg)
+                        else:
+                            logger.error(msg)
+                            raise QualityGateError(msg)
+                if min_row_ratio is not None and prev_df.height > 0:
+                    if clean_df.height < int(prev_df.height * min_row_ratio):
+                        msg = (
+                            f"[{name}] 有效行数骤降 ({clean_df.height} < {prev_df.height} * {min_row_ratio:.2f})，"
+                            f"保留上一版有效缓存 (source={source})"
+                        )
+                        if force:
+                            logger.warning("%s -- 已由 force=True 显式放行覆盖", msg)
+                        else:
+                            logger.error(msg)
+                            raise QualityGateError(msg)
 
             if validator is not None:
                 validator(clean_df, prev_df)

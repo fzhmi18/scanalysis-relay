@@ -504,6 +504,19 @@ class TencentClient:
                         resp.raise_for_status()
                         body = resp.json()
                     break
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    status_code = exc.response.status_code if exc.response is not None else None
+                    if status_code == 501:
+                        # Permanent protocol/endpoint rejection (e.g. overseas IP 501):
+                        # abort retries AND abort all remaining chunks for this symbol immediately.
+                        raise ProviderRequestError(
+                            f"Tencent daily HTTP 501 for {std} ({param_str}): {exc}",
+                            status_code=501,
+                            permanent=True,
+                        ) from exc
+                    if attempt < 2:
+                        time.sleep(0.4 * (2**attempt))
                 except (httpx.HTTPError, ValueError) as exc:
                     last_exc = exc
                     if attempt < 2:

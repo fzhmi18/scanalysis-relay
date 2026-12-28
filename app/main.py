@@ -148,7 +148,15 @@ def create_app(
         threshold=cfg.circuit_breaker_threshold,
         cooldown_seconds=cfg.circuit_breaker_cooldown_seconds,
     )
-    adj_service = AdjFactorService(store, tdxc, emc, breaker, tencent_client=tc, sina_client=sc)
+    adj_service = AdjFactorService(
+        store,
+        tdxc,
+        emc,
+        breaker,
+        tencent_client=tc,
+        sina_client=sc,
+        daily_bar_sources=cfg.adj_daily_bar_sources,
+    )
     financial_service = FinancialService(store, tdxc, emc, breaker)
     daily_service = DailyService(store, tc, tdxc, emc, breaker)
     realtime_service = RealtimeService(cfg, tc, sc, breaker)

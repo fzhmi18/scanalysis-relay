@@ -379,6 +379,11 @@ class TdxTcpSession:
             0,
         )
         body = self._request(pkt)
+        if len(body) == 2 and body == b"\x20\x03":
+            raise ProviderRequestError(
+                "TDX daily bar protocol rejected (2-byte 0x0320 response)",
+                permanent=True,
+            )
         if len(body) <= 2:
             return []
         bar_count = struct.unpack("<H", body[:2])[0]
@@ -574,9 +579,11 @@ class TdxClient:
         asset_type: str = "stock",
         beg: str | None = None,
         max_pages: int = 5,
+        page_size: int = 800,
     ) -> list[dict[str, Any]]:
         """Fetch unadjusted daily bars for one symbol via TDX TCP with backward pagination."""
         beg_iso = f"{beg[:4]}-{beg[4:6]}-{beg[6:8]}" if beg and len(beg) == 8 else None
+        per_page = min(800, max(1, page_size))
         session = TdxTcpSession(self._hosts, timeout=min(self._timeout, 6.0))
         chunks: list[list[dict[str, Any]]] = []
         try:
@@ -584,15 +591,15 @@ class TdxClient:
                 batch = session.get_daily_bars(
                     symbol,
                     asset_type=asset_type,
-                    start=page * 800,
-                    count=800,
+                    start=page * per_page,
+                    count=per_page,
                 )
                 if not batch:
                     break
                 chunks.append(batch)
                 if beg_iso and batch[0]["date"] <= beg_iso:
                     break
-                if len(batch) < 800:
+                if len(batch) < per_page:
                     break
         finally:
             session.close()

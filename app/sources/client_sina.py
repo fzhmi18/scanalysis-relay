@@ -87,6 +87,17 @@ class SinaClient:
                     raw_json = _extract_json_payload(resp.text)
                     data = json.loads(raw_json)
                 break
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                status_code = exc.response.status_code if exc.response is not None else None
+                if status_code == 501:
+                    raise ProviderRequestError(
+                        f"Sina daily HTTP 501 for {std_symbol}: {exc}",
+                        status_code=501,
+                        permanent=True,
+                    ) from exc
+                if attempt < 2:
+                    time.sleep(0.4 * (2**attempt))
             except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
                 last_exc = exc
                 if attempt < 2:

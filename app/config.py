@@ -10,6 +10,22 @@ DEFAULT_TRUSTED_PROXY_IPS = (
 )
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+DEFAULT_ADJ_DAILY_BAR_SOURCES = "tdx,sina,eastmoney,tencent"
+VALID_ADJ_DAILY_BAR_SOURCES: tuple[str, ...] = ("tdx", "sina", "eastmoney", "tencent")
+
+
+def parse_daily_bar_sources(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated daily bar source priority list, preserving order and deduplicating."""
+    if not raw or not raw.strip():
+        return VALID_ADJ_DAILY_BAR_SOURCES
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        cleaned = token.strip().lower()
+        if cleaned in VALID_ADJ_DAILY_BAR_SOURCES and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out) if out else VALID_ADJ_DAILY_BAR_SOURCES
 
 
 def _parse_bool(value: str | None, default: bool = True) -> bool:
@@ -80,6 +96,7 @@ class Settings:
     circuit_breaker_threshold: int = 3
     circuit_breaker_cooldown_seconds: float = 120.0
     tdx_hosts: str = ""
+    adj_daily_bar_sources: str = DEFAULT_ADJ_DAILY_BAR_SOURCES
 
 
 def load_settings() -> Settings:
@@ -127,4 +144,8 @@ def load_settings() -> Settings:
             os.getenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS"), 120.0, minimum=5.0
         ),
         tdx_hosts=os.getenv("TDX_HOSTS", "").strip(),
+        adj_daily_bar_sources=(
+            os.getenv("ADJ_DAILY_BAR_SOURCES", DEFAULT_ADJ_DAILY_BAR_SOURCES).strip()
+            or DEFAULT_ADJ_DAILY_BAR_SOURCES
+        ),
     )
