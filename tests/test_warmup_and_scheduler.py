@@ -372,6 +372,7 @@ def test_adj_factor_etf_skips_daily_fetch_for_no_event_and_isolates_single_error
                 }
             ],
             "510500.SH": [],  # No events -> must NOT trigger daily kline fetch
+            "510050.SH": [],  # No events -> keeps single-error ratio at 1/4 (25% <= 30%)
         },
         etf_errors={"159915.SZ"},  # Single symbol failure -> skipped with warning
         daily_bars={
@@ -390,10 +391,117 @@ def test_adj_factor_etf_skips_daily_fetch_for_no_event_and_isolates_single_error
         max_workers=4,
         request_delay_seconds=0.0,
     )
-    res = svc.refresh_etf(["510300.SH", "510500.SH", "159915.SZ"])
+    res = svc.refresh_etf(["510300.SH", "510500.SH", "510050.SH", "159915.SZ"])
     assert res.row_count == 1
     assert res.symbol_count == 1
     assert em.daily_calls == ["510300.SH"]  # Only symbol with actual event fetched daily bars
+
+
+def test_eastmoney_clist_page2_failure_raises_and_triggers_tdx_fallback(tmp_path: Path):
+    import httpx
+    from app.sources.eastmoney_client import EastmoneyClient
+    from app.sources.errors import ProviderRequestError
+
+    def _transport(req: httpx.Request) -> httpx.Response:
+        pn = req.url.params.get("pn")
+        if pn == "1":
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "data": {
+                        "total": 200,
+                        "diff": [
+                            {"f12": "510300", "f13": 1},
+                            {"f12": "159915", "f13": 0},
+                        ],
+                    }
+                },
+            )
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response", request=req)
+
+    em = EastmoneyClient(timeout=2.0)
+    em._client.close()
+    em._client = httpx.Client(transport=httpx.MockTransport(_transport))
+    try:
+        with pytest.raises(ProviderRequestError, match="page 2 failed"):
+            em.fetch_etf_list()
+
+        store = AtomicParquetStore(tmp_path / "cache")
+        tdx = _FakeTdx(etfs=["510050.SH", "510300.SH", "159915.SZ", "588000.SH"])
+        resolver = UniverseResolver(Settings(), store, em, tdx)  # type: ignore[arg-type]
+        discovered = resolver.discover_etf_universe()
+        assert discovered == ["159915.SZ", "510050.SH", "510300.SH", "588000.SH"]
+        assert tdx.etf_list_calls == 1
+    finally:
+        em.close()
+
+
+def test_adj_factor_etf_aborts_publish_when_failure_rate_exceeds_threshold(tmp_path: Path):
+    from app.sources.errors import ProviderRequestError
+
+    store = AtomicParquetStore(tmp_path / "cache")
+    etf_syms = [f"51030{i}.SH" for i in range(10)]
+    failing_syms = set(etf_syms[:4])  # 4/10 = 40% > 30% threshold
+    ok_sym = etf_syms[4]
+
+    em = _FakeEm(
+        etf_events={
+            ok_sym: [
+                {
+                    "symbol": ok_sym,
+                    "trade_date": "2025-01-15",
+                    "dividend": 0.08,
+                    "bonus": 0.0,
+                    "allot": 0.0,
+                    "allot_price": 0.0,
+                    "quantity_ratio": 1.0,
+                }
+            ],
+        },
+        etf_errors=failing_syms,
+        daily_bars={
+            ok_sym: [
+                {"symbol": ok_sym, "date": "2025-01-14", "close": 4.080},
+                {"symbol": ok_sym, "date": "2025-01-15", "close": 4.010},
+            ]
+        },
+    )
+    tdx = _FakeTdx()
+    svc = AdjFactorService(
+        store,
+        tdx,  # type: ignore[arg-type]
+        em,  # type: ignore[arg-type]
+        SourceCircuitBreaker(),
+        max_workers=4,
+        request_delay_seconds=0.0,
+    )
+
+    # Seed existing valid cache to verify partial crawl does NOT overwrite it
+    svc.publish_events(
+        [
+            {
+                "symbol": "510050.SH",
+                "trade_date": "2024-12-01",
+                "ex_factor": 1.02,
+                "dividend": 0.05,
+                "bonus": 0.0,
+                "allot": 0.0,
+                "allot_price": 0.0,
+                "prev_close": 2.55,
+            }
+        ],
+        asset_type="etf",
+        source="seed",
+    )
+
+    with pytest.raises(ProviderRequestError):
+        svc.refresh_etf(etf_syms)
+
+    # Existing cache must remain untouched
+    df = store.load_df("adj_factors_etf")
+    assert df.height == 1
+    assert df["symbol"].to_list() == ["510050.SH"]
 
 
 def test_warmup_cache_cli_arg_parsing():

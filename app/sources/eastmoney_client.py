@@ -159,10 +159,9 @@ class EastmoneyClient:
                 resp.raise_for_status()
                 payload = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
-                if page == 1:
-                    raise ProviderRequestError(f"Eastmoney clist ({asset_type}) failed: {exc}") from exc
-                logger.warning("Eastmoney clist (%s) page %d failed: %s", asset_type, page, exc)
-                break
+                raise ProviderRequestError(
+                    f"Eastmoney clist ({asset_type}) page {page} failed: {exc}"
+                ) from exc
 
             data = (payload or {}).get("data") or {}
             if total_expected is None and isinstance(data.get("total"), int):

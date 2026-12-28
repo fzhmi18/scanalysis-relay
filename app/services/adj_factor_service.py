@@ -264,6 +264,7 @@ class AdjFactorService:
         daily_bar_sources: str | tuple[str, ...] | list[str] | None = None,
         max_workers: int = 5,
         request_delay_seconds: float = 0.03,
+        max_etf_failure_ratio: float = 0.30,
     ) -> None:
         self._store = store
         self._tdx = tdx_client
@@ -279,6 +280,7 @@ class AdjFactorService:
             self._daily_bar_sources = parse_daily_bar_sources(",".join(daily_bar_sources))
         self._max_workers = max(1, min(6, max_workers))
         self._request_delay_seconds = max(0.0, request_delay_seconds)
+        self._max_etf_failure_ratio = max(0.0, min(1.0, max_etf_failure_ratio))
 
     def is_ready(self, asset_type: str = "stock") -> bool:
         return self._store.is_ready(_dataset_name(asset_type))
@@ -460,8 +462,12 @@ class AdjFactorService:
                             failed,
                             time.monotonic() - t0,
                         )
-            if failed > 0 and failed >= total and not raw:
-                raise ProviderRequestError(f"All {total} Eastmoney ETF fhsp requests failed")
+            failure_ratio = failed / total
+            if failed > 0 and (failed >= total or failure_ratio > self._max_etf_failure_ratio):
+                raise ProviderRequestError(
+                    f"Eastmoney ETF fhsp failure rate too high: {failed}/{total} "
+                    f"({failure_ratio:.1%} > {self._max_etf_failure_ratio:.0%})"
+                )
             return self._build_events_from_raw(
                 raw,
                 asset_type="etf",
