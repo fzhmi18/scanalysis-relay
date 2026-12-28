@@ -240,6 +240,7 @@ class HealthResponse(BaseModel):
     frame_version: int
     collector: dict[str, Any]
     cache: dict[str, int]
+    datasets_ready: dict[str, bool] = Field(default_factory=dict)
 
 
 class PluginReleaseManifest(BaseModel):

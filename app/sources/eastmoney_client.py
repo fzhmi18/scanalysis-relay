@@ -17,8 +17,9 @@ from .symbols import normalize_symbol
 logger = logging.getLogger(__name__)
 
 _DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 _KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-_FUND_FHSP_URL = "https://api.fund.eastmoney.com/f10/fhsp"
+_FUND_FHSP_PAGE_URL = "https://fundf10.eastmoney.com/fhsp_{code}.html"
 
 _DEFAULT_HEADERS = {
     "User-Agent": (
@@ -129,6 +130,101 @@ class EastmoneyClient:
                 break
         return rows
 
+    def _query_clist(
+        self,
+        *,
+        fs: str,
+        asset_type: str,
+        page_size: int = 100,
+        max_pages: int = 100,
+    ) -> list[str]:
+        """Paginate Eastmoney push2 clist endpoint and return normalized symbols."""
+        seen: set[str] = set()
+        symbols: list[str] = []
+        total_expected: int | None = None
+        for page in range(1, max_pages + 1):
+            params = {
+                "pn": page,
+                "pz": page_size,
+                "po": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+                "fid": "f12",
+                "fs": fs,
+                "fields": "f12,f13",
+            }
+            try:
+                resp = self._client.get(_CLIST_URL, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                if page == 1:
+                    raise ProviderRequestError(f"Eastmoney clist ({asset_type}) failed: {exc}") from exc
+                logger.warning("Eastmoney clist (%s) page %d failed: %s", asset_type, page, exc)
+                break
+
+            data = (payload or {}).get("data") or {}
+            if total_expected is None and isinstance(data.get("total"), int):
+                total_expected = int(data["total"])
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if not diff:
+                break
+
+            added_in_page = 0
+            for item in diff:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("f12") or "").strip()
+                if len(code) != 6 or not code.isdigit():
+                    continue
+                if asset_type == "etf":
+                    market = item.get("f13")
+                    exch = "SH" if str(market) == "1" else ("SZ" if str(market) == "0" else "")
+                    if not exch:
+                        continue
+                    try:
+                        std = normalize_symbol(f"{code}.{exch}", asset_type="etf")
+                    except ValueError:
+                        continue
+                    if not std.endswith((".SH", ".SZ")):
+                        continue
+                else:
+                    try:
+                        std = normalize_symbol(code, asset_type="stock")
+                    except ValueError:
+                        continue
+                if std not in seen:
+                    seen.add(std)
+                    symbols.append(std)
+                    added_in_page += 1
+
+            if added_in_page == 0:
+                break
+            if total_expected is not None and len(symbols) >= total_expected:
+                break
+        return sorted(symbols)
+
+    def fetch_stock_list(self) -> list[str]:
+        """Fetch full A-share stock list (SH/SZ/BJ) from Eastmoney."""
+        return self._query_clist(
+            fs="m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048",
+            asset_type="stock",
+            page_size=100,
+            max_pages=100,
+        )
+
+    def fetch_etf_list(self) -> list[str]:
+        """Fetch full exchange-traded ETF list (.SH/.SZ) from Eastmoney."""
+        return self._query_clist(
+            fs="b:MK0021,b:MK0022,b:MK0023,b:MK0024",
+            asset_type="etf",
+            page_size=100,
+            max_pages=40,
+        )
+
     def fetch_stock_dividends(self, symbols: list[str] | None = None) -> list[dict[str, Any]]:
         """Fetch A-share dividend/bonus/allotment events from Eastmoney RPT_SHAREBONUS_DET."""
         filter_expr = '(EX_DIVIDEND_DATE>="2010-01-01")'
@@ -169,75 +265,64 @@ class EastmoneyClient:
         return events
 
     def fetch_etf_dividends_and_splits(self, symbol: str) -> list[dict[str, Any]]:
-        """Fetch ETF dividend and share split/merge events from Eastmoney fund F10 fhsp."""
+        """Fetch ETF dividend and share split/merge events from Eastmoney fund F10 fhsp page."""
         std = normalize_symbol(symbol, asset_type="etf")
         code = std.split(".")[0]
+        page_url = _FUND_FHSP_PAGE_URL.format(code=code)
         try:
             resp = self._client.get(
-                _FUND_FHSP_URL,
-                params={"code": code, "pageIndex": 1, "pageSize": 100},
-                headers={**_DEFAULT_HEADERS, "Referer": f"https://fundf10.eastmoney.com/fhsp_{code}.html"},
+                page_url,
+                headers={**_DEFAULT_HEADERS, "Referer": "https://fundf10.eastmoney.com/"},
             )
             resp.raise_for_status()
-            text = resp.text.strip()
+            content = resp.text
         except httpx.HTTPError as exc:
             raise ProviderRequestError(f"Eastmoney ETF fhsp failed for {std}: {exc}") from exc
 
-        # Parse JSON or var apidata={...}
-        data_obj: dict[str, Any] = {}
-        if text.startswith("{"):
-            data_obj = json.loads(text)
-        else:
-            m = re.search(r"var\s+\w+\s*=\s*(\{.*\})", text, re.DOTALL)
-            if m:
-                try:
-                    data_obj = json.loads(m.group(1))
-                except json.JSONDecodeError:
-                    data_obj = {}
-
         events: list[dict[str, Any]] = []
-        # HTML/JSON fallback: parse FH/CF tables if present in content
-        content = str(data_obj.get("content") or text)
-        # Look for dividend rows: YYYY-MM-DD ... 每份派现金X元
-        for row_m in re.finditer(
-            r"<tr>.*?(\d{4}-\d{2}-\d{2}).*?(\d{4}-\d{2}-\d{2}).*?每份派现金\s*([0-9.]+)\s*元.*?</tr>",
-            content,
-            re.DOTALL,
-        ):
-            ex_date = _clean_date(row_m.group(2))
-            div_val = _clean_num(row_m.group(3))
-            if ex_date and div_val is not None and div_val > 0:
-                events.append(
-                    {
-                        "symbol": std,
-                        "trade_date": ex_date,
-                        "dividend": div_val,
-                        "bonus": 0.0,
-                        "allot": 0.0,
-                        "allot_price": 0.0,
-                        "quantity_ratio": 1.0,
-                    }
-                )
-        # Look for split/merge rows: 折算/拆分比例 1:X
-        for row_m in re.finditer(
-            r"<tr>.*?(\d{4}-\d{2}-\d{2}).*?1\s*[:：]\s*([0-9.]+).*?</tr>",
-            content,
-            re.DOTALL,
-        ):
-            ex_date = _clean_date(row_m.group(1))
-            ratio = _clean_num(row_m.group(2))
-            if ex_date and ratio is not None and ratio > 0 and abs(ratio - 1.0) > 1e-6:
-                events.append(
-                    {
-                        "symbol": std,
-                        "trade_date": ex_date,
-                        "dividend": 0.0,
-                        "bonus": ratio - 1.0,
-                        "allot": 0.0,
-                        "allot_price": 0.0,
-                        "quantity_ratio": ratio,
-                    }
-                )
+        for row_html in re.findall(r"<tr[^>]*>(.*?)</tr>", content, re.DOTALL):
+            dates = re.findall(r"\d{4}-\d{2}-\d{2}", row_html)
+            if not dates:
+                continue
+
+            # Dividend row: supports both "每10份派现金X元" and "每份派现金X元"
+            m_div10 = re.search(r"每10份派现金\s*([0-9.]+)\s*元", row_html)
+            m_div1 = None if m_div10 else re.search(r"每份派现金\s*([0-9.]+)\s*元", row_html)
+            if m_div10 or m_div1:
+                ex_date = _clean_date(dates[1] if len(dates) >= 2 else dates[0])
+                raw_div = _clean_num((m_div10 or m_div1).group(1))  # type: ignore[union-attr]
+                div_per_share = (raw_div / 10.0) if (m_div10 and raw_div is not None) else raw_div
+                if ex_date and div_per_share is not None and div_per_share > 0:
+                    events.append(
+                        {
+                            "symbol": std,
+                            "trade_date": ex_date,
+                            "dividend": div_per_share,
+                            "bonus": 0.0,
+                            "allot": 0.0,
+                            "allot_price": 0.0,
+                            "quantity_ratio": 1.0,
+                        }
+                    )
+                continue
+
+            # Split/merge row: "1:X"
+            m_split = re.search(r"1\s*[:：]\s*([0-9.]+)", row_html)
+            if m_split:
+                ex_date = _clean_date(dates[0])
+                ratio = _clean_num(m_split.group(1))
+                if ex_date and ratio is not None and ratio > 0 and abs(ratio - 1.0) > 1e-6:
+                    events.append(
+                        {
+                            "symbol": std,
+                            "trade_date": ex_date,
+                            "dividend": 0.0,
+                            "bonus": ratio - 1.0,
+                            "allot": 0.0,
+                            "allot_price": 0.0,
+                            "quantity_ratio": ratio,
+                        }
+                    )
         return events
 
     def fetch_announce_dates(self, report_dates: list[str]) -> dict[tuple[str, str], str]:

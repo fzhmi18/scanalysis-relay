@@ -1,8 +1,10 @@
 """Adjustment factor service with half-up ref_price, limit-check gate, and atomic Parquet cache."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
-from datetime import date
+import time
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -12,6 +14,7 @@ from ..cache import normalize_unique_symbols
 from ..schemas import ADJ_FACTOR_COLUMNS
 from ..sources.circuit_breaker import SourceCircuitBreaker, run_with_failover
 from ..sources.eastmoney_client import EastmoneyClient
+from ..sources.errors import ProviderRequestError
 from ..sources.tdx_client import TdxClient
 from ..storage.atomic_parquet import AtomicParquetStore, PublishResult, df_to_json_rows
 
@@ -119,11 +122,16 @@ class AdjFactorService:
         tdx_client: TdxClient,
         eastmoney_client: EastmoneyClient,
         breaker: SourceCircuitBreaker,
+        *,
+        max_workers: int = 5,
+        request_delay_seconds: float = 0.03,
     ) -> None:
         self._store = store
         self._tdx = tdx_client
         self._em = eastmoney_client
         self._breaker = breaker
+        self._max_workers = max(1, min(6, max_workers))
+        self._request_delay_seconds = max(0.0, request_delay_seconds)
 
     def is_ready(self, asset_type: str = "stock") -> bool:
         return self._store.is_ready(_dataset_name(asset_type))
@@ -194,6 +202,8 @@ class AdjFactorService:
     ) -> PublishResult:
         """Collect stock adj_factors via primary (TDX xdxr) + backup (Eastmoney) and publish."""
         norm_symbols = normalize_unique_symbols(symbols, asset_type="stock")
+        t0 = time.monotonic()
+        logger.info("Starting adj_factors_stock refresh for %d symbols", len(norm_symbols))
 
         def _fetch_tdx() -> list[dict[str, Any]]:
             raw_events = self._tdx.fetch_xdxr_batch(norm_symbols, asset_type="stock")
@@ -229,7 +239,15 @@ class AdjFactorService:
             breaker=self._breaker,
             is_valid_fn=lambda rows: len(rows) > 0,
         )
-        return self.publish_events(events, asset_type="stock", source=src)
+        res = self.publish_events(events, asset_type="stock", source=src)
+        logger.info(
+            "Completed adj_factors_stock refresh in %.1fs: source=%s rows=%d symbols=%d",
+            time.monotonic() - t0,
+            res.source,
+            res.row_count,
+            res.symbol_count,
+        )
+        return res
 
     def refresh_etf(
         self,
@@ -238,11 +256,42 @@ class AdjFactorService:
     ) -> PublishResult:
         """Collect ETF adj_factors via primary (Eastmoney fund fhsp) + backup (TDX xdxr) and publish."""
         norm_symbols = normalize_unique_symbols(symbols, asset_type="etf")
+        t0 = time.monotonic()
+        logger.info("Starting adj_factors_etf refresh for %d symbols", len(norm_symbols))
+
+        def _fetch_one_etf_em(sym: str) -> list[dict[str, Any]]:
+            if self._request_delay_seconds > 0:
+                time.sleep(self._request_delay_seconds)
+            return self._em.fetch_etf_dividends_and_splits(sym)
 
         def _fetch_em() -> list[dict[str, Any]]:
             raw: list[dict[str, Any]] = []
-            for sym in norm_symbols:
-                raw.extend(self._em.fetch_etf_dividends_and_splits(sym))
+            failed = 0
+            completed = 0
+            total = len(norm_symbols)
+            if total == 0:
+                return []
+            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+                future_map = {pool.submit(_fetch_one_etf_em, sym): sym for sym in norm_symbols}
+                for fut in as_completed(future_map):
+                    sym = future_map[fut]
+                    completed += 1
+                    try:
+                        raw.extend(fut.result())
+                    except Exception as exc:  # noqa: BLE001
+                        failed += 1
+                        logger.warning("Eastmoney ETF fhsp skipped for %s: %s", sym, exc)
+                    if completed % 200 == 0 or completed == total:
+                        logger.info(
+                            "ETF fhsp progress: %d/%d symbols (events=%d, failed=%d, elapsed=%.1fs)",
+                            completed,
+                            total,
+                            len(raw),
+                            failed,
+                            time.monotonic() - t0,
+                        )
+            if failed > 0 and failed >= total and not raw:
+                raise ProviderRequestError(f"All {total} Eastmoney ETF fhsp requests failed")
             return self._build_events_from_raw(raw, asset_type="etf", daily_lookup=daily_lookup)
 
         def _fetch_tdx() -> list[dict[str, Any]]:
@@ -273,7 +322,15 @@ class AdjFactorService:
             breaker=self._breaker,
             is_valid_fn=lambda rows: len(rows) > 0,
         )
-        return self.publish_events(events, asset_type="etf", source=src)
+        res = self.publish_events(events, asset_type="etf", source=src)
+        logger.info(
+            "Completed adj_factors_etf refresh in %.1fs: source=%s rows=%d symbols=%d",
+            time.monotonic() - t0,
+            res.source,
+            res.row_count,
+            res.symbol_count,
+        )
+        return res
 
     def _build_events_from_raw(
         self,
@@ -282,11 +339,78 @@ class AdjFactorService:
         asset_type: str,
         daily_lookup: dict[tuple[str, str], tuple[float, float | None]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Enrich raw events with prev_close/ex_close from daily bars and apply quality gate."""
-        out: list[dict[str, Any]] = []
+        """Enrich raw events with prev_close/ex_close from daily bars and apply quality gate.
+
+        Only fetches unadjusted daily bars for symbols that actually have dividend/split events
+        missing from `daily_lookup`, using bounded concurrency and gentle throttling.
+        """
+        if not raw_events:
+            return []
+
         lookup = daily_lookup or {}
-        # Lazily fetch unadjusted daily bars if needed for prev_close
+        # Determine only those symbols that actually have events needing daily bar lookup
+        date_bounds_by_sym: dict[str, tuple[date, date]] = {}
+        for ev in raw_events:
+            sym = ev["symbol"]
+            td = ev["trade_date"]
+            if (sym, td) in lookup:
+                continue
+            try:
+                ev_dt = date.fromisoformat(td)
+            except ValueError:
+                continue
+            prev_bounds = date_bounds_by_sym.get(sym)
+            if prev_bounds is None:
+                date_bounds_by_sym[sym] = (ev_dt, ev_dt)
+            else:
+                date_bounds_by_sym[sym] = (min(prev_bounds[0], ev_dt), max(prev_bounds[1], ev_dt))
+
         per_symbol_bars: dict[str, list[dict[str, Any]]] = {}
+        if date_bounds_by_sym:
+            t_bars = time.monotonic()
+            total_syms = len(date_bounds_by_sym)
+            logger.info(
+                "Fetching daily prev_close/ex_close bars (%s) for %d symbols with events",
+                asset_type,
+                total_syms,
+            )
+
+            def _fetch_bars(sym: str, bounds: tuple[date, date]) -> tuple[str, list[dict[str, Any]]]:
+                if self._request_delay_seconds > 0:
+                    time.sleep(self._request_delay_seconds)
+                beg = (bounds[0] - timedelta(days=20)).strftime("%Y%m%d")
+                end = (bounds[1] + timedelta(days=7)).strftime("%Y%m%d")
+                bars = self._em.fetch_daily_unadjusted(sym, asset_type=asset_type, beg=beg, end=end)
+                return sym, bars
+
+            completed = 0
+            failed = 0
+            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+                future_map = {
+                    pool.submit(_fetch_bars, sym, bounds): sym
+                    for sym, bounds in date_bounds_by_sym.items()
+                }
+                for fut in as_completed(future_map):
+                    sym = future_map[fut]
+                    completed += 1
+                    try:
+                        _, bars = fut.result()
+                        per_symbol_bars[sym] = bars
+                    except Exception as exc:  # noqa: BLE001
+                        failed += 1
+                        per_symbol_bars[sym] = []
+                        logger.warning("Daily bars fetch skipped for %s (%s): %s", sym, asset_type, exc)
+                    if completed % 200 == 0 or completed == total_syms:
+                        logger.info(
+                            "AdjFactor daily-bar enrichment (%s): %d/%d symbols (failed=%d, elapsed=%.1fs)",
+                            asset_type,
+                            completed,
+                            total_syms,
+                            failed,
+                            time.monotonic() - t_bars,
+                        )
+
+        out: list[dict[str, Any]] = []
         for ev in raw_events:
             sym = ev["symbol"]
             td = ev["trade_date"]
@@ -295,12 +419,7 @@ class AdjFactorService:
             if (sym, td) in lookup:
                 prev_close, ex_close = lookup[(sym, td)]
             else:
-                if sym not in per_symbol_bars:
-                    try:
-                        per_symbol_bars[sym] = self._em.fetch_daily_unadjusted(sym, asset_type=asset_type)
-                    except Exception:  # noqa: BLE001
-                        per_symbol_bars[sym] = []
-                bars = per_symbol_bars[sym]
+                bars = per_symbol_bars.get(sym) or []
                 for idx, b in enumerate(bars):
                     if b["date"] == td:
                         ex_close = b["close"]

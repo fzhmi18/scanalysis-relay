@@ -73,6 +73,7 @@ class Settings:
     plugin_update_rpm: int = 30
     data_cache_dir: str = "./data/cache"
     scheduler_enabled: bool = True
+    scheduler_collect_daily: bool = False
     realtime_poll_enabled: bool = True
     realtime_poll_interval_seconds: float = 4.0
     upstream_timeout_seconds: float = 10.0
@@ -111,6 +112,7 @@ def load_settings() -> Settings:
         plugin_update_rpm=_parse_int(os.getenv("PLUGIN_UPDATE_RPM"), 30, minimum=0),
         data_cache_dir=os.getenv("DATA_CACHE_DIR", "./data/cache").strip() or "./data/cache",
         scheduler_enabled=_parse_bool(os.getenv("SCHEDULER_ENABLED"), True),
+        scheduler_collect_daily=_parse_bool(os.getenv("SCHEDULER_COLLECT_DAILY"), False),
         realtime_poll_enabled=_parse_bool(os.getenv("REALTIME_POLL_ENABLED"), True),
         realtime_poll_interval_seconds=_parse_float(
             os.getenv("REALTIME_POLL_INTERVAL_SECONDS"), 4.0, minimum=1.0

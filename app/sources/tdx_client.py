@@ -284,6 +284,31 @@ class TdxTcpSession:
                     raise ProviderRequestError(f"TDX request failed: {exc}") from exc
         raise ProviderRequestError("TDX request failed")
 
+    def get_security_list(self, market: int, start: int = 0) -> list[tuple[str, str]]:
+        """Fetch up to 1000 securities `(code, name)` for `market` (0=SZ, 1=SH) starting at `start`."""
+        pkt = struct.pack(
+            "<12sHH",
+            bytes.fromhex("0c0118640101060006005004"),
+            market,
+            start,
+        )
+        body = self._request(pkt)
+        if len(body) < 2:
+            return []
+        count = struct.unpack("<H", body[:2])[0]
+        pos = 2
+        out: list[tuple[str, str]] = []
+        for _ in range(count):
+            if pos + 29 > len(body):
+                break
+            rec = body[pos : pos + 29]
+            pos += 29
+            code = rec[0:6].decode("ascii", errors="ignore").strip("\x00 ")
+            name = rec[8:16].decode("gbk", errors="ignore").strip("\x00 ")
+            if len(code) == 6 and code.isdigit():
+                out.append((code, name))
+        return out
+
     def get_xdxr_info(self, symbol: str, asset_type: str = "stock") -> list[TdxXdxrEvent]:
         market, code, std_symbol = _symbol_to_tdx(symbol, asset_type=asset_type)
         if market not in (0, 1):
@@ -457,17 +482,79 @@ class TdxClient:
     def close(self) -> None:
         self._http.close()
 
+    def fetch_stock_list(self) -> list[str]:
+        """Fetch full SH/SZ A-share stock list via TDX TCP security list."""
+        session = TdxTcpSession(self._hosts, timeout=min(self._timeout, 6.0))
+        seen: set[str] = set()
+        try:
+            for market, exch, prefixes in (
+                (1, "SH", ("60", "688", "689")),
+                (0, "SZ", ("00", "30")),
+            ):
+                start = 0
+                while start < 30000:
+                    batch = session.get_security_list(market, start)
+                    if not batch:
+                        break
+                    for code, _name in batch:
+                        if code.startswith(prefixes):
+                            seen.add(f"{code}.{exch}")
+                    if len(batch) < 1000:
+                        break
+                    start += len(batch)
+        finally:
+            session.close()
+        return sorted(seen)
+
+    def fetch_etf_list(self) -> list[str]:
+        """Fetch exchange-traded ETF list (.SH/.SZ) via TDX TCP security list."""
+        session = TdxTcpSession(self._hosts, timeout=min(self._timeout, 6.0))
+        seen: set[str] = set()
+        try:
+            for market, exch, prefixes in (
+                (1, "SH", ("51", "52", "56", "58")),
+                (0, "SZ", ("15",)),
+            ):
+                start = 0
+                while start < 30000:
+                    batch = session.get_security_list(market, start)
+                    if not batch:
+                        break
+                    for code, _name in batch:
+                        if code.startswith(prefixes):
+                            seen.add(f"{code}.{exch}")
+                    if len(batch) < 1000:
+                        break
+                    start += len(batch)
+        finally:
+            session.close()
+        return sorted(seen)
+
     def fetch_xdxr_batch(self, symbols: list[str], asset_type: str = "stock") -> list[TdxXdxrEvent]:
         session = TdxTcpSession(self._hosts, timeout=min(self._timeout, 6.0))
         events: list[TdxXdxrEvent] = []
+        consecutive_errors = 0
+        total = len(symbols)
         try:
-            for sym in symbols:
+            for idx, sym in enumerate(symbols, start=1):
                 try:
                     events.extend(session.get_xdxr_info(sym, asset_type=asset_type))
-                except ProviderRequestError:
-                    raise
+                    consecutive_errors = 0
+                except ProviderRequestError as exc:
+                    consecutive_errors += 1
+                    logger.warning("TDX xdxr failed for %s (%d consecutive): %s", sym, consecutive_errors, exc)
+                    if consecutive_errors >= 5:
+                        raise
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("TDX xdxr skipped for %s: %s", sym, exc)
+                if idx % 500 == 0 or idx == total:
+                    logger.info(
+                        "TDX xdxr progress (%s): %d/%d symbols, %d raw events",
+                        asset_type,
+                        idx,
+                        total,
+                        len(events),
+                    )
         finally:
             session.close()
         return events

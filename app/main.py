@@ -63,6 +63,7 @@ from .sources.eastmoney_client import EastmoneyClient
 from .sources.errors import ProviderRequestError
 from .sources.tdx_client import TdxClient
 from .storage.atomic_parquet import AtomicParquetStore, CacheNotReadyError
+from .universe import UniverseResolver
 
 logger = logging.getLogger(__name__)
 _SMALL_BATCH_BACKFILL_LIMIT = 200
@@ -139,7 +140,14 @@ def create_app(
     financial_service = FinancialService(store, tdxc, emc, breaker)
     daily_service = DailyService(store, tc, tdxc, emc, breaker)
     realtime_service = RealtimeService(cfg, tc, sc, breaker)
-    scheduler = AfterHoursScheduler(cfg, adj_service, financial_service, daily_service)
+    universe_resolver = UniverseResolver(cfg, store, emc, tdxc)
+    scheduler = AfterHoursScheduler(
+        cfg,
+        adj_service,
+        financial_service,
+        daily_service,
+        universe_resolver=universe_resolver,
+    )
 
     depth5_cache = Depth5Cache(ttl_seconds=cfg.depth5_cache_ttl_seconds)
     minute_cache = MinuteCache(
@@ -193,6 +201,7 @@ def create_app(
     app.state.financial_service = financial_service
     app.state.daily_service = daily_service
     app.state.realtime_service = realtime_service
+    app.state.universe_resolver = universe_resolver
     app.state.scheduler = scheduler
 
     @app.exception_handler(CacheNotReadyError)
@@ -245,6 +254,17 @@ def create_app(
                 "depth5": depth5_cache.size(),
                 "minute_history_days": m_stats["minute_history_days"],
                 "minute_today": m_stats["minute_today"],
+            },
+            datasets_ready={
+                "financial_metrics": financial_service.is_ready("metrics"),
+                "financial_income": financial_service.is_ready("income"),
+                "financial_balance_sheet": financial_service.is_ready("balance_sheet"),
+                "financial_cash_flow": financial_service.is_ready("cash_flow"),
+                "financial_shares": financial_service.is_ready("shares"),
+                "adj_factors_etf": adj_service.is_ready("etf"),
+                "adj_factors_stock": adj_service.is_ready("stock"),
+                "daily_stock": daily_service.is_ready("stock"),
+                "daily_etf": daily_service.is_ready("etf"),
             },
         )
 
