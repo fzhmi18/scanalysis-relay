@@ -225,44 +225,81 @@ class EastmoneyClient:
             max_pages=40,
         )
 
-    def fetch_stock_dividends(self, symbols: list[str] | None = None) -> list[dict[str, Any]]:
-        """Fetch A-share dividend/bonus/allotment events from Eastmoney RPT_SHAREBONUS_DET."""
-        filter_expr = '(EX_DIVIDEND_DATE>="2010-01-01")'
+    def fetch_stock_dividends(
+        self,
+        symbols: list[str] | None = None,
+        *,
+        start_year: int = 2010,
+    ) -> list[dict[str, Any]]:
+        """Fetch A-share dividend/bonus/transfer events from Eastmoney RPT_SHAREBONUS_DET.
+
+        When `symbols` is None (or > 50), queries year-by-year from `start_year` through
+        next year so total rows (~48k since 2010) never hit per-query pagination caps.
+        """
+        columns = "SECUCODE,EX_DIVIDEND_DATE,PRETAX_BONUS_RMB,BONUS_IT_RATIO,BONUS_RATIO,IT_RATIO"
+        raw: list[dict[str, Any]] = []
         if symbols and len(symbols) <= 50:
             codes = ",".join(f'"{normalize_symbol(s)}"' for s in symbols)
-            filter_expr = f'(SECUCODE in ({codes}))'
-        raw = self._query_datacenter(
-            report_name="RPT_SHAREBONUS_DET",
-            columns="SECUCODE,EX_DIVIDEND_DATE,PRETAX_BONUS_RMB,BONUS_IT_RATIO,ASSIGN_IT_RATIO,RIGHT_ISSUE_RATIO,RIGHT_ISSUE_PRICE",
-            filter_expr=filter_expr,
-            sort_columns="EX_DIVIDEND_DATE",
-            sort_types="-1",
-            page_size=500,
-            max_pages=40 if not symbols else 5,
-        )
-        events: list[dict[str, Any]] = []
+            filter_expr = f"(SECUCODE in ({codes}))(EX_DIVIDEND_DATE>='{start_year}-01-01')"
+            raw = self._query_datacenter(
+                report_name="RPT_SHAREBONUS_DET",
+                columns=columns,
+                filter_expr=filter_expr,
+                sort_columns="EX_DIVIDEND_DATE",
+                sort_types="-1",
+                page_size=500,
+                max_pages=10,
+            )
+        else:
+            end_year = date.today().year + 1
+            for year in range(start_year, end_year + 1):
+                filter_expr = (
+                    f"(EX_DIVIDEND_DATE>='{year}-01-01')"
+                    f"(EX_DIVIDEND_DATE<'{year + 1}-01-01')"
+                )
+                year_rows = self._query_datacenter(
+                    report_name="RPT_SHAREBONUS_DET",
+                    columns=columns,
+                    filter_expr=filter_expr,
+                    sort_columns="EX_DIVIDEND_DATE",
+                    sort_types="-1",
+                    page_size=500,
+                    max_pages=30,
+                )
+                raw.extend(year_rows)
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
         for item in raw:
             secucode = str(item.get("SECUCODE") or "").strip().upper()
             ex_date = _clean_date(item.get("EX_DIVIDEND_DATE"))
             if not secucode or not ex_date:
                 continue
             div_10 = _clean_num(item.get("PRETAX_BONUS_RMB")) or 0.0
-            bonus_10 = _clean_num(item.get("BONUS_IT_RATIO")) or 0.0
-            assign_10 = _clean_num(item.get("ASSIGN_IT_RATIO")) or 0.0
-            allot_10 = _clean_num(item.get("RIGHT_ISSUE_RATIO")) or 0.0
-            allot_px = _clean_num(item.get("RIGHT_ISSUE_PRICE")) or 0.0
-            events.append(
-                {
+            bonus_it_10 = _clean_num(item.get("BONUS_IT_RATIO"))
+            if bonus_it_10 is not None:
+                bonus_10 = bonus_it_10
+            else:
+                bonus_10 = (_clean_num(item.get("BONUS_RATIO")) or 0.0) + (
+                    _clean_num(item.get("IT_RATIO")) or 0.0
+                )
+            div = max(0.0, div_10 / 10.0)
+            bonus = max(0.0, bonus_10 / 10.0)
+            key = (secucode, ex_date)
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = {
                     "symbol": secucode,
                     "trade_date": ex_date,
-                    "dividend": max(0.0, div_10 / 10.0),
-                    "bonus": max(0.0, (bonus_10 + assign_10) / 10.0),
-                    "allot": max(0.0, allot_10 / 10.0),
-                    "allot_price": max(0.0, allot_px),
+                    "dividend": div,
+                    "bonus": bonus,
+                    "allot": 0.0,
+                    "allot_price": 0.0,
                     "quantity_ratio": 1.0,
                 }
-            )
-        return events
+            else:
+                existing["dividend"] += div
+                existing["bonus"] += bonus
+        return list(merged.values())
 
     def fetch_etf_dividends_and_splits(self, symbol: str) -> list[dict[str, Any]]:
         """Fetch ETF dividend and share split/merge events from Eastmoney fund F10 fhsp page."""

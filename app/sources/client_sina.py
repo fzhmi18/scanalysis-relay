@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+import time
 from datetime import datetime
 
 import httpx
@@ -16,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 _SINA_KLINE_URL = (
     "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_data=/CN_MarketDataService.getKLineData"
+)
+_SINA_DAILY_URL = (
+    "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 )
 _JSONP_RE = re.compile(r"=\s*\((.*)\)\s*;?\s*$", re.DOTALL)
 
@@ -54,6 +58,77 @@ class SinaClient:
     def close(self) -> None:
         with self._lock:
             self._client.close()
+
+    def fetch_daily_unadjusted(
+        self,
+        symbol: str,
+        *,
+        asset_type: str = "stock",
+        datalen: int = 10000,
+    ) -> list[dict]:
+        """Fetch unadjusted daily bars (`scale=240`) from Sina Finance."""
+        sina_code = to_sina_code(symbol, asset_type=asset_type)
+        std_symbol = from_vendor_code(sina_code)
+        last_exc: Exception | None = None
+        data: object = None
+        for attempt in range(3):
+            try:
+                with self._sem:
+                    resp = self._client.get(
+                        _SINA_DAILY_URL,
+                        params={
+                            "symbol": sina_code,
+                            "scale": "240",
+                            "ma": "no",
+                            "datalen": str(datalen),
+                        },
+                    )
+                    resp.raise_for_status()
+                    raw_json = _extract_json_payload(resp.text)
+                    data = json.loads(raw_json)
+                break
+            except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.4 * (2**attempt))
+        if data is None:
+            if last_exc is not None:
+                raise ProviderRequestError(f"Sina daily request failed for {std_symbol}: {last_exc}") from last_exc
+            return []
+        if not isinstance(data, list):
+            return []
+
+        bars: list[dict] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            day_str = str(item.get("day") or "").strip()[:10]
+            if len(day_str) != 10:
+                continue
+            try:
+                o = float(item["open"])
+                c = float(item["close"])
+                h = float(item["high"])
+                l = float(item["low"])
+                vol_shares = float(item.get("volume") or 0.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if c <= 0:
+                continue
+            bars.append(
+                {
+                    "symbol": std_symbol,
+                    "date": day_str,
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": int(vol_shares // 100),
+                    "amount": None,
+                }
+            )
+        bars.sort(key=lambda b: b["date"])
+        return bars
 
     def fetch_minute_history(
         self,

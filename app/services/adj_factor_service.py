@@ -13,6 +13,8 @@ import polars as pl
 from ..cache import normalize_unique_symbols
 from ..schemas import ADJ_FACTOR_COLUMNS
 from ..sources.circuit_breaker import SourceCircuitBreaker, run_with_failover
+from ..sources.client_sina import SinaClient
+from ..sources.client_tencent import TencentClient
 from ..sources.eastmoney_client import EastmoneyClient
 from ..sources.errors import ProviderRequestError
 from ..sources.tdx_client import TdxClient
@@ -123,15 +125,23 @@ class AdjFactorService:
         eastmoney_client: EastmoneyClient,
         breaker: SourceCircuitBreaker,
         *,
+        tencent_client: TencentClient | None = None,
+        sina_client: SinaClient | None = None,
         max_workers: int = 5,
         request_delay_seconds: float = 0.03,
     ) -> None:
         self._store = store
         self._tdx = tdx_client
         self._em = eastmoney_client
+        self._tencent = tencent_client
+        self._sina = sina_client
         self._breaker = breaker
         self._max_workers = max(1, min(6, max_workers))
         self._request_delay_seconds = max(0.0, request_delay_seconds)
+        self._em_bar_cooldown_until: float = 0.0
+        self._em_bar_consec_failures: int = 0
+        self._tc_bar_cooldown_until: float = 0.0
+        self._tc_bar_consec_failures: int = 0
 
     def is_ready(self, asset_type: str = "stock") -> bool:
         return self._store.is_ready(_dataset_name(asset_type))
@@ -332,6 +342,114 @@ class AdjFactorService:
         )
         return res
 
+    def _load_daily_cache_lookup(
+        self,
+        asset_type: str,
+        needed_pairs: set[tuple[str, str]],
+    ) -> dict[tuple[str, str], tuple[float, float | None]]:
+        """Extract `(prev_close, ex_close)` from local `daily_{asset_type}` Parquet cache if ready."""
+        dataset = f"daily_{asset_type}"
+        if not needed_pairs or not self._store.is_ready(dataset):
+            return {}
+        try:
+            df = self._store.load_df(dataset)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load local %s cache for adj_factor lookup: %s", dataset, exc)
+            return {}
+        if df.is_empty():
+            return {}
+
+        needed_syms = sorted({sym for sym, _ in needed_pairs})
+        sub = (
+            df.filter(pl.col("symbol").is_in(needed_syms))
+            .sort(["symbol", "date"])
+            .with_columns(pl.col("close").shift(1).over("symbol").alias("prev_close"))
+        )
+        out: dict[tuple[str, str], tuple[float, float | None]] = {}
+        for sym, dt_str, close_px, prev_px in sub.select(
+            ["symbol", "date", "close", "prev_close"]
+        ).iter_rows():
+            if (sym, dt_str) in needed_pairs and prev_px is not None and prev_px > 0:
+                ex_c = float(close_px) if close_px is not None and close_px > 0 else None
+                out[(sym, dt_str)] = (float(prev_px), ex_c)
+        return out
+
+    def _fetch_bars_with_fallback(
+        self,
+        sym: str,
+        bounds: tuple[date, date],
+        asset_type: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch unadjusted daily bars with bounded retries, cooldown, and TDX/Tencent fallback."""
+        beg = (bounds[0] - timedelta(days=20)).strftime("%Y%m%d")
+        end = (bounds[1] + timedelta(days=7)).strftime("%Y%m%d")
+        last_exc: Exception | None = None
+
+        now = time.monotonic()
+        if now >= self._em_bar_cooldown_until:
+            for attempt in range(3):
+                if self._request_delay_seconds > 0:
+                    time.sleep(self._request_delay_seconds * (1 + attempt))
+                try:
+                    bars = self._em.fetch_daily_unadjusted(sym, asset_type=asset_type, beg=beg, end=end)
+                    if bars:
+                        self._em_bar_consec_failures = 0
+                        return bars
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(0.3 * (2**attempt))
+            self._em_bar_consec_failures += 1
+            if self._em_bar_consec_failures >= 5:
+                self._em_bar_cooldown_until = time.monotonic() + 60.0
+                logger.warning(
+                    "Eastmoney daily kline hit %d consecutive failures; cooling down 60s and routing to fallback",
+                    self._em_bar_consec_failures,
+                )
+
+        # Fallback 1: TDX unadjusted daily bars
+        try:
+            tdx_bars = self._tdx.fetch_daily_unadjusted(sym, asset_type=asset_type, beg=beg)
+            if tdx_bars:
+                return tdx_bars
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+
+        # Fallback 2: Tencent unadjusted daily bars (chunked by <=5y windows)
+        if self._tencent is not None and time.monotonic() >= self._tc_bar_cooldown_until:
+            try:
+                tc_bars = self._tencent.fetch_daily_unadjusted(
+                    sym,
+                    asset_type=asset_type,
+                    beg=beg,
+                    end=end,
+                )
+                if tc_bars:
+                    self._tc_bar_consec_failures = 0
+                    return tc_bars
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                self._tc_bar_consec_failures += 1
+                if self._tc_bar_consec_failures >= 5:
+                    self._tc_bar_cooldown_until = time.monotonic() + 60.0
+                    logger.warning(
+                        "Tencent daily kline hit %d consecutive failures; cooling down 60s and routing to Sina",
+                        self._tc_bar_consec_failures,
+                    )
+
+        # Fallback 3: Sina unadjusted daily bars (single-call full history)
+        if self._sina is not None:
+            try:
+                sina_bars = self._sina.fetch_daily_unadjusted(sym, asset_type=asset_type)
+                if sina_bars:
+                    return sina_bars
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+
+        if last_exc is not None:
+            raise last_exc
+        return []
+
     def _build_events_from_raw(
         self,
         raw_events: list[dict[str, Any]],
@@ -341,14 +459,32 @@ class AdjFactorService:
     ) -> list[dict[str, Any]]:
         """Enrich raw events with prev_close/ex_close from daily bars and apply quality gate.
 
-        Only fetches unadjusted daily bars for symbols that actually have dividend/split events
-        missing from `daily_lookup`, using bounded concurrency and gentle throttling.
+        Resolution order:
+        1. Caller-supplied `daily_lookup`
+        2. Local `daily_{asset_type}` Parquet cache (when ready)
+        3. Bounded-concurrency remote fetch (Eastmoney with retry/backoff + TDX fallback)
         """
         if not raw_events:
             return []
 
-        lookup = daily_lookup or {}
-        # Determine only those symbols that actually have events needing daily bar lookup
+        lookup: dict[tuple[str, str], tuple[float, float | None]] = dict(daily_lookup or {})
+        missing_pairs = {
+            (ev["symbol"], ev["trade_date"])
+            for ev in raw_events
+            if (ev["symbol"], ev["trade_date"]) not in lookup
+        }
+        if missing_pairs:
+            cache_hits = self._load_daily_cache_lookup(asset_type, missing_pairs)
+            if cache_hits:
+                lookup.update(cache_hits)
+                logger.info(
+                    "AdjFactor daily-bar cache hit (%s): %d/%d event dates resolved locally",
+                    asset_type,
+                    len(cache_hits),
+                    len(missing_pairs),
+                )
+
+        # Determine only those symbols that actually have events needing remote daily bar lookup
         date_bounds_by_sym: dict[str, tuple[date, date]] = {}
         for ev in raw_events:
             sym = ev["symbol"]
@@ -369,33 +505,26 @@ class AdjFactorService:
         if date_bounds_by_sym:
             t_bars = time.monotonic()
             total_syms = len(date_bounds_by_sym)
+            worker_count = min(3, self._max_workers)
             logger.info(
-                "Fetching daily prev_close/ex_close bars (%s) for %d symbols with events",
+                "Fetching daily prev_close/ex_close bars (%s) for %d symbols with events (workers=%d)",
                 asset_type,
                 total_syms,
+                worker_count,
             )
-
-            def _fetch_bars(sym: str, bounds: tuple[date, date]) -> tuple[str, list[dict[str, Any]]]:
-                if self._request_delay_seconds > 0:
-                    time.sleep(self._request_delay_seconds)
-                beg = (bounds[0] - timedelta(days=20)).strftime("%Y%m%d")
-                end = (bounds[1] + timedelta(days=7)).strftime("%Y%m%d")
-                bars = self._em.fetch_daily_unadjusted(sym, asset_type=asset_type, beg=beg, end=end)
-                return sym, bars
 
             completed = 0
             failed = 0
-            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
                 future_map = {
-                    pool.submit(_fetch_bars, sym, bounds): sym
+                    pool.submit(self._fetch_bars_with_fallback, sym, bounds, asset_type): sym
                     for sym, bounds in date_bounds_by_sym.items()
                 }
                 for fut in as_completed(future_map):
                     sym = future_map[fut]
                     completed += 1
                     try:
-                        _, bars = fut.result()
-                        per_symbol_bars[sym] = bars
+                        per_symbol_bars[sym] = fut.result()
                     except Exception as exc:  # noqa: BLE001
                         failed += 1
                         per_symbol_bars[sym] = []

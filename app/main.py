@@ -69,6 +69,17 @@ logger = logging.getLogger(__name__)
 _SMALL_BATCH_BACKFILL_LIMIT = 200
 
 
+def _configure_app_logging() -> None:
+    """Ensure `app.*` INFO logs (e.g. warmup & scheduler progress) emit under uvicorn."""
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if not logging.getLogger().handlers and not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
+        app_logger.addHandler(handler)
+        app_logger.propagate = False
+
+
 def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
     """Return True if an If-None-Match header matches `current_etag`."""
     if not if_none_match:
@@ -115,6 +126,7 @@ def create_app(
     parquet_store: AtomicParquetStore | None = None,
 ) -> FastAPI:
     """Create and configure the scanalysis-relay FastAPI application."""
+    _configure_app_logging()
     cfg = settings or load_settings()
     trusted_networks = parse_trusted_proxy_networks(cfg.trusted_proxy_ips)
     rate_limiter = PerKeyRateLimiter(rpm=cfg.per_key_rpm)
@@ -136,7 +148,7 @@ def create_app(
         threshold=cfg.circuit_breaker_threshold,
         cooldown_seconds=cfg.circuit_breaker_cooldown_seconds,
     )
-    adj_service = AdjFactorService(store, tdxc, emc, breaker)
+    adj_service = AdjFactorService(store, tdxc, emc, breaker, tencent_client=tc, sina_client=sc)
     financial_service = FinancialService(store, tdxc, emc, breaker)
     daily_service = DailyService(store, tc, tdxc, emc, breaker)
     realtime_service = RealtimeService(cfg, tc, sc, breaker)

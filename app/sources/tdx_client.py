@@ -21,14 +21,14 @@ from .symbols import normalize_symbol
 logger = logging.getLogger(__name__)
 
 DEFAULT_TDX_HOSTS: tuple[tuple[str, int], ...] = (
+    ("180.153.18.170", 7709),
+    ("218.75.126.9", 7709),
     ("119.147.212.81", 7709),
     ("112.74.214.43", 7709),
     ("221.231.141.60", 7709),
     ("101.227.73.20", 7709),
     ("14.215.128.18", 7709),
     ("59.173.18.140", 7709),
-    ("180.153.18.170", 7709),
-    ("218.75.126.9", 7709),
 )
 
 _GPCW_BASE_URL = "http://down.tdx.com.cn:8001/tdxfin"
@@ -313,7 +313,13 @@ class TdxTcpSession:
         market, code, std_symbol = _symbol_to_tdx(symbol, asset_type=asset_type)
         if market not in (0, 1):
             return []
-        pkt = struct.pack("<12sB6s", bytes.fromhex("0c1f187600010b000b000f00"), market, code.encode("ascii"))
+        pkt = struct.pack(
+            "<12sHB6s",
+            bytes.fromhex("0c1f187600010b000b000f00"),
+            1,
+            market,
+            code.encode("ascii"),
+        )
         body = self._request(pkt)
         if len(body) < 11:
             return []
@@ -352,26 +358,28 @@ class TdxTcpSession:
         symbol: str,
         *,
         asset_type: str = "stock",
+        start: int = 0,
         count: int = 800,
     ) -> list[dict[str, Any]]:
         market, code, std_symbol = _symbol_to_tdx(symbol, asset_type=asset_type)
         if market not in (0, 1):
             return []
-        # category 9 = daily bar
+        # category 9 = daily bar; header declares 28 bytes (0x001c) including cmd 0x052d
         pkt = struct.pack(
-            "<12sH6sHHHHII",
-            bytes.fromhex("0c1c086000011a001a002d05"),
+            "<12sH6sHHHHIIH",
+            bytes.fromhex("0c0f086000011c001c002d05"),
             market,
             code.encode("ascii"),
             9,
             1,
-            0,
+            max(0, start),
             min(800, max(1, count)),
+            0,
             0,
             0,
         )
         body = self._request(pkt)
-        if len(body) < 2:
+        if len(body) <= 2:
             return []
         bar_count = struct.unpack("<H", body[:2])[0]
         pos = 2
@@ -558,6 +566,49 @@ class TdxClient:
         finally:
             session.close()
         return events
+
+    def fetch_daily_unadjusted(
+        self,
+        symbol: str,
+        *,
+        asset_type: str = "stock",
+        beg: str | None = None,
+        max_pages: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Fetch unadjusted daily bars for one symbol via TDX TCP with backward pagination."""
+        beg_iso = f"{beg[:4]}-{beg[4:6]}-{beg[6:8]}" if beg and len(beg) == 8 else None
+        session = TdxTcpSession(self._hosts, timeout=min(self._timeout, 6.0))
+        chunks: list[list[dict[str, Any]]] = []
+        try:
+            for page in range(max_pages):
+                batch = session.get_daily_bars(
+                    symbol,
+                    asset_type=asset_type,
+                    start=page * 800,
+                    count=800,
+                )
+                if not batch:
+                    break
+                chunks.append(batch)
+                if beg_iso and batch[0]["date"] <= beg_iso:
+                    break
+                if len(batch) < 800:
+                    break
+        finally:
+            session.close()
+        if not chunks:
+            return []
+        # Chunks are fetched newest-page-first; reverse so overall order is chronological
+        bars: list[dict[str, Any]] = []
+        seen_dates: set[str] = set()
+        for chunk in reversed(chunks):
+            for bar in chunk:
+                dt = bar["date"]
+                if dt not in seen_dates:
+                    seen_dates.add(dt)
+                    bars.append(bar)
+        bars.sort(key=lambda b: b["date"])
+        return bars
 
     def fetch_daily_batch(
         self,

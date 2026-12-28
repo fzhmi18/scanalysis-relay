@@ -24,6 +24,7 @@ from app.services.adj_factor_service import AdjFactorService
 from app.services.daily_service import DailyService
 from app.services.financial_service import FinancialService
 from app.sources.circuit_breaker import SourceCircuitBreaker
+from app.sources.client_sina import SinaClient
 from app.sources.client_tencent import TencentClient
 from app.sources.eastmoney_client import EastmoneyClient
 from app.sources.tdx_client import TdxClient
@@ -125,6 +126,7 @@ def run_warmup(
     )
 
     tc: TencentClient | None = None
+    sc: SinaClient | None = None
     tdxc: TdxClient | None = None
     emc: EastmoneyClient | None = None
 
@@ -135,10 +137,11 @@ def run_warmup(
             cooldown_seconds=cfg.circuit_breaker_cooldown_seconds,
         )
         tc = TencentClient(timeout=cfg.upstream_timeout_seconds, max_workers=6, batch_size=80)
+        sc = SinaClient(timeout=cfg.upstream_timeout_seconds, max_workers=4)
         tdxc = TdxClient(hosts_raw=cfg.tdx_hosts, timeout=cfg.upstream_timeout_seconds)
         emc = EastmoneyClient(timeout=cfg.upstream_timeout_seconds)
         fin_svc = financial_service or FinancialService(store, tdxc, emc, breaker)
-        adj_svc = adj_service or AdjFactorService(store, tdxc, emc, breaker)
+        adj_svc = adj_service or AdjFactorService(store, tdxc, emc, breaker, tencent_client=tc, sina_client=sc)
         day_svc = daily_service or DailyService(store, tc, tdxc, emc, breaker)
         resolver = universe_resolver or UniverseResolver(cfg, store, emc, tdxc)
     else:
@@ -313,6 +316,8 @@ def run_warmup(
     finally:
         if tc is not None:
             tc.close()
+        if sc is not None:
+            sc.close()
         if tdxc is not None:
             tdxc.close()
         if emc is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -458,58 +459,99 @@ class TencentClient:
         *,
         asset_type: str = "stock",
         limit: int = 800,
+        beg: str | None = None,
+        end: str | None = None,
     ) -> list[dict[str, object]]:
         """Fetch unadjusted daily bars from Tencent fqkline endpoint.
 
         Tencent returns daily volume in lots (手) and amount in 10,000 yuan (万元).
+        When `beg`/`end` (`YYYYMMDD`) are provided, chunks into <=5-year windows so
+        all historical bars are returned without hitting Tencent's per-call cap.
         """
         tc_code = to_tencent_code(symbol, asset_type=asset_type)
         std = from_vendor_code(tc_code)
-        try:
-            with self._sem:
-                resp = self._client.get(
-                    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                    params={"param": f"{tc_code},day,,,{limit},"},
-                )
-                resp.raise_for_status()
-                body = resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise ProviderRequestError(f"Tencent daily failed for {std}: {exc}") from exc
 
-        node = (body.get("data") or {}).get(tc_code) or {}
-        raw_days = node.get("day") or []
+        def _fmt_iso(s: str) -> str:
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and "-" not in s else s[:10]
+
+        if beg and end:
+            beg_y = int(_fmt_iso(beg)[:4])
+            end_y = int(_fmt_iso(end)[:4])
+            params_list: list[str] = []
+            cur = beg_y
+            while cur <= end_y:
+                chunk_end = min(end_y, cur + 4)
+                s_dt = _fmt_iso(beg) if cur == beg_y else f"{cur}-01-01"
+                e_dt = _fmt_iso(end) if chunk_end == end_y else f"{chunk_end}-12-31"
+                params_list.append(f"{tc_code},day,{s_dt},{e_dt},1500,")
+                cur = chunk_end + 1
+        else:
+            params_list = [f"{tc_code},day,,,{limit},"]
+
         bars: list[dict[str, object]] = []
-        for item in raw_days:
-            if not isinstance(item, list) or len(item) < 6:
-                continue
-            dt_str = str(item[0]).strip()[:10]
-            try:
-                o = float(item[1])
-                c = float(item[2])
-                h = float(item[3])
-                l = float(item[4])
-                vol_lots = int(float(item[5]))
-            except (TypeError, ValueError):
-                continue
-            if c <= 0:
-                continue
-            amt_yuan: float | None = None
-            if len(item) >= 9:
+        seen_dates: set[str] = set()
+        last_exc: Exception | None = None
+        succeeded_chunks = 0
+        for param_str in params_list:
+            body = None
+            for attempt in range(3):
                 try:
-                    amt_wan = float(item[8])
-                    amt_yuan = round(amt_wan * 10000.0, 2)
+                    with self._sem:
+                        resp = self._client.get(
+                            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                            params={"param": param_str},
+                        )
+                        resp.raise_for_status()
+                        body = resp.json()
+                    break
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(0.4 * (2**attempt))
+            if body is None:
+                logger.warning("Tencent daily chunk skipped for %s (%s): %s", std, param_str, last_exc)
+                continue
+            succeeded_chunks += 1
+
+            node = (body.get("data") or {}).get(tc_code) or {}
+            raw_days = node.get("day") or []
+            for item in raw_days:
+                if not isinstance(item, list) or len(item) < 6:
+                    continue
+                dt_str = str(item[0]).strip()[:10]
+                if not dt_str or dt_str in seen_dates:
+                    continue
+                try:
+                    o = float(item[1])
+                    c = float(item[2])
+                    h = float(item[3])
+                    l = float(item[4])
+                    vol_lots = int(float(item[5]))
                 except (TypeError, ValueError):
-                    amt_yuan = None
-            bars.append(
-                {
-                    "symbol": std,
-                    "date": dt_str,
-                    "open": o,
-                    "high": h,
-                    "low": l,
-                    "close": c,
-                    "volume": vol_lots,
-                    "amount": amt_yuan,
-                }
-            )
+                    continue
+                if c <= 0:
+                    continue
+                seen_dates.add(dt_str)
+                amt_yuan: float | None = None
+                if len(item) >= 9:
+                    try:
+                        amt_wan = float(item[8])
+                        amt_yuan = round(amt_wan * 10000.0, 2)
+                    except (TypeError, ValueError):
+                        amt_yuan = None
+                bars.append(
+                    {
+                        "symbol": std,
+                        "date": dt_str,
+                        "open": o,
+                        "high": h,
+                        "low": l,
+                        "close": c,
+                        "volume": vol_lots,
+                        "amount": amt_yuan,
+                    }
+                )
+        if succeeded_chunks == 0 and last_exc is not None:
+            raise ProviderRequestError(f"Tencent daily failed for {std}: {last_exc}") from last_exc
+        bars.sort(key=lambda b: str(b["date"]))
         return bars
