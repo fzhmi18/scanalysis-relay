@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import date
 from typing import Any
 
 import polars as pl
@@ -40,6 +41,73 @@ def _non_null_score(row: dict[str, Any], value_cols: list[str]) -> int:
     return sum(1 for c in value_cols if row.get(c) is not None)
 
 
+_STRUCTURAL_NONZERO_COLS = frozenset({
+    "total_assets",
+    "total_current_assets",
+    "total_non_current_assets",
+    "total_current_liabilities",
+    "total_non_current_liabilities",
+    "total_equity",
+    "cash_and_equivalents",
+})
+
+_FINANCIAL_INST_NA_COLS = frozenset({
+    "gross_margin",
+    "accounts_receivable",
+    "inventory",
+    "accounts_payable",
+    "short_term_borrowing",
+    "long_term_borrowing",
+    "selling_expense",
+    "rd_expense",
+    "financial_expense",
+})
+
+
+def _sanitize_tdx_row(table: str, row: dict[str, Any], *, is_financial_inst: bool) -> dict[str, Any]:
+    """Convert TDX gpcw 0.0 placeholder values into None for N/A or structurally missing fields."""
+    if table == "shares":
+        for col in ("total_shares", "float_shares"):
+            v = row.get(col)
+            if v is not None and v <= 0:
+                row[col] = None
+        return row
+
+    if table == "metrics":
+        inv_t = row.get("inventory_turnover")
+        if inv_t is not None and inv_t <= 0:
+            row["inventory_turnover"] = None
+        if is_financial_inst and row.get("gross_margin") == 0.0:
+            row["gross_margin"] = None
+        return row
+
+    for col in _STRUCTURAL_NONZERO_COLS:
+        if col in row and row[col] == 0.0:
+            row[col] = None
+
+    if is_financial_inst:
+        for col in _FINANCIAL_INST_NA_COLS:
+            if col in row and row[col] == 0.0:
+                row[col] = None
+
+    return row
+
+
+def _valid_announce_date(ann: Any, period_end: str, today_iso: str) -> str | None:
+    if not ann:
+        return None
+    ann_s = str(ann).strip()
+    if len(ann_s) >= 10:
+        ann_s = ann_s[:10]
+    try:
+        date.fromisoformat(ann_s)
+    except ValueError:
+        return None
+    if ann_s < period_end or ann_s > today_iso:
+        return None
+    return ann_s
+
+
 def deduplicate_financial_rows(rows: list[dict[str, Any]], table: str) -> list[dict[str, Any]]:
     """Enforce strict conflict-free deduplication:
 
@@ -51,16 +119,20 @@ def deduplicate_financial_rows(rows: list[dict[str, Any]], table: str) -> list[d
     """
     cols = FINANCIAL_COLUMNS_BY_TABLE[table]
     value_cols = [c for c in cols if c not in ("symbol", "period_end", "announce_date")]
+    today_iso = date.today().isoformat()
 
     best_announce_by_period: dict[tuple[str, str], str] = {}
     for row in rows:
-        sym = row.get("symbol")
+        sym = str(row.get("symbol") or "").strip().upper()
         p_end = row.get("period_end")
-        ann = row.get("announce_date")
-        if sym and p_end and ann:
-            prev = best_announce_by_period.get((sym, p_end))
+        if not sym or not p_end:
+            continue
+        p_end_s = str(p_end)
+        ann = _valid_announce_date(row.get("announce_date"), p_end_s, today_iso)
+        if ann:
+            prev = best_announce_by_period.get((sym, p_end_s))
             if prev is None or ann > prev:
-                best_announce_by_period[(sym, p_end)] = ann
+                best_announce_by_period[(sym, p_end_s)] = ann
 
     dedup: dict[tuple[str, str, str | None], dict[str, Any]] = {}
     for raw in rows:
@@ -68,12 +140,13 @@ def deduplicate_financial_rows(rows: list[dict[str, Any]], table: str) -> list[d
         p_end = raw.get("period_end")
         if not sym or not p_end:
             continue
-        ann = raw.get("announce_date") or best_announce_by_period.get((sym, p_end))
-        key = (sym, str(p_end), str(ann) if ann else None)
+        p_end_s = str(p_end)
+        ann = _valid_announce_date(raw.get("announce_date"), p_end_s, today_iso) or best_announce_by_period.get((sym, p_end_s))
+        key = (sym, p_end_s, ann)
         cleaned: dict[str, Any] = {
             "symbol": sym,
-            "period_end": str(p_end),
-            "announce_date": str(ann) if ann else None,
+            "period_end": p_end_s,
+            "announce_date": ann,
         }
         for c in value_cols:
             cleaned[c] = _clean_float(raw.get(c))
@@ -191,9 +264,14 @@ class FinancialService:
                 announce_map = {}
 
             by_table: dict[str, list[dict[str, Any]]] = {t: [] for t in FINANCIAL_COLUMNS_BY_TABLE}
+            cur_assets_idx = TDX_GPCW_FIELD_MAP["balance_sheet"]["total_current_assets"]
+            cur_liab_idx = TDX_GPCW_FIELD_MAP["balance_sheet"]["total_current_liabilities"]
             for period_end, stock_map in periods:
                 for sym, vals in stock_map.items():
                     ann_date = announce_map.get((sym, period_end))
+                    ca = vals[cur_assets_idx] if cur_assets_idx < len(vals) else None
+                    cl = vals[cur_liab_idx] if cur_liab_idx < len(vals) else None
+                    is_financial_inst = (ca is None or ca == 0.0) and (cl is None or cl == 0.0)
                     for tbl, fmap in TDX_GPCW_FIELD_MAP.items():
                         row: dict[str, Any] = {
                             "symbol": sym,
@@ -202,7 +280,7 @@ class FinancialService:
                         }
                         for col_name, idx in fmap.items():
                             row[col_name] = vals[idx] if idx < len(vals) else None
-                        by_table[tbl].append(row)
+                        by_table[tbl].append(_sanitize_tdx_row(tbl, row, is_financial_inst=is_financial_inst))
             return by_table
 
         def _fetch_from_eastmoney() -> dict[str, list[dict[str, Any]]]:

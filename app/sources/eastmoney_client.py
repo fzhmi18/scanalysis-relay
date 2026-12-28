@@ -326,22 +326,44 @@ class EastmoneyClient:
         return events
 
     def fetch_announce_dates(self, report_dates: list[str]) -> dict[tuple[str, str], str]:
-        """Fetch real `NOTICE_DATE` map `(symbol, period_end) -> announce_date` from Eastmoney."""
+        """Fetch real `NOTICE_DATE` map `(symbol, period_end) -> announce_date` from Eastmoney.
+
+        Fetches per report date so a single period failure never wipes out other periods,
+        and enforces `period_end <= announce_date <= today`.
+        """
         mapping: dict[tuple[str, str], str] = {}
+        today_iso = date.today().isoformat()
         for rpt in report_dates:
-            raw = self._query_datacenter(
-                report_name="RPT_LICO_FN_CPD",
-                columns="SECUCODE,REPORTDATE,NOTICE_DATE",
-                filter_expr=f"(REPORTDATE='{rpt}')",
-                page_size=500,
-                max_pages=15,
-            )
+            raw: list[dict[str, Any]] = []
+            try:
+                raw = self._query_datacenter(
+                    report_name="RPT_LICO_FN_CPD",
+                    columns="SECUCODE,REPORTDATE,NOTICE_DATE",
+                    filter_expr=f"(REPORTDATE='{rpt}')",
+                    page_size=500,
+                    max_pages=25,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Eastmoney RPT_LICO_FN_CPD announce_date failed for %s: %s", rpt, exc)
+                try:
+                    raw = self._query_datacenter(
+                        report_name="RPT_DMSK_FN_INCOME",
+                        columns="SECUCODE,REPORT_DATE,NOTICE_DATE",
+                        filter_expr=f"(REPORT_DATE='{rpt}')",
+                        page_size=500,
+                        max_pages=25,
+                    )
+                except Exception as exc2:  # noqa: BLE001
+                    logger.warning("Eastmoney RPT_DMSK_FN_INCOME announce_date fallback failed for %s: %s", rpt, exc2)
+                    continue
             for item in raw:
                 sym = str(item.get("SECUCODE") or "").strip().upper()
-                p_end = _clean_date(item.get("REPORTDATE"))
+                p_end = _clean_date(item.get("REPORTDATE") or item.get("REPORT_DATE"))
                 ann = _clean_date(item.get("NOTICE_DATE"))
-                if sym and p_end and ann:
-                    mapping[(sym, p_end)] = ann
+                if sym and p_end and ann and p_end <= ann <= today_iso:
+                    prev = mapping.get((sym, p_end))
+                    if prev is None or ann > prev:
+                        mapping[(sym, p_end)] = ann
         return mapping
 
     def fetch_financial_table_by_period(
@@ -394,10 +416,10 @@ class EastmoneyClient:
         if table == "shares":
             raw = self._query_datacenter(
                 report_name="RPT_DMSK_FN_BALANCE",
-                columns="SECUCODE,REPORT_DATE,NOTICE_DATE,SHARE_CAPITAL",
+                columns="SECUCODE,REPORT_DATE,NOTICE_DATE",
                 filter_expr=filter_expr,
                 page_size=500,
-                max_pages=15,
+                max_pages=25,
             )
             return [self._map_em_shares(r) for r in raw if r.get("SECUCODE")]
         raise ValueError(f"Unsupported financial table: {table}")
