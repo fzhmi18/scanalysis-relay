@@ -36,19 +36,33 @@ from .releases import (
     PluginReleaseNotFoundError,
     PluginReleaseStore,
 )
+from .scheduler import AfterHoursScheduler
 from .schemas import (
+    AdjFactorRequest,
     AuthVerifyResponse,
+    CAPABILITIES,
     ColumnarMinuteResponse,
+    ColumnarResponse,
+    DailyRequest,
     Depth5Request,
+    FinancialRequest,
     FullMinuteBatchRequest,
     HealthResponse,
     MinuteRequest,
     PluginReleaseManifest,
 )
+from .services.adj_factor_service import AdjFactorService
+from .services.daily_service import DailyService
+from .services.financial_service import FinancialService
+from .services.realtime_service import RealtimeService
 from .sources.aggregator import SnapshotToMinuteAggregator
+from .sources.circuit_breaker import SourceCircuitBreaker
 from .sources.client_sina import SinaClient
 from .sources.client_tencent import TencentClient
+from .sources.eastmoney_client import EastmoneyClient
 from .sources.errors import ProviderRequestError
+from .sources.tdx_client import TdxClient
+from .storage.atomic_parquet import AtomicParquetStore, CacheNotReadyError
 
 logger = logging.getLogger(__name__)
 _SMALL_BATCH_BACKFILL_LIMIT = 200
@@ -95,6 +109,9 @@ def create_app(
     tencent_client: TencentClient | None = None,
     sina_client: SinaClient | None = None,
     aggregator: SnapshotToMinuteAggregator | None = None,
+    tdx_client: TdxClient | None = None,
+    eastmoney_client: EastmoneyClient | None = None,
+    parquet_store: AtomicParquetStore | None = None,
 ) -> FastAPI:
     """Create and configure the scanalysis-relay FastAPI application."""
     cfg = settings or load_settings()
@@ -105,9 +122,24 @@ def create_app(
     release_store = PluginReleaseStore(cfg.plugin_releases_dir)
     owns_tencent = tencent_client is None
     owns_sina = sina_client is None
+    owns_tdx = tdx_client is None
+    owns_em = eastmoney_client is None
     tc = tencent_client or TencentClient(timeout=8.0, max_workers=6, batch_size=80)
     sc = sina_client or SinaClient(timeout=10.0, max_workers=4)
+    tdxc = tdx_client or TdxClient(hosts_raw=cfg.tdx_hosts, timeout=cfg.upstream_timeout_seconds)
+    emc = eastmoney_client or EastmoneyClient(timeout=cfg.upstream_timeout_seconds)
     agg = aggregator or SnapshotToMinuteAggregator()
+
+    store = parquet_store or AtomicParquetStore(cfg.data_cache_dir)
+    breaker = SourceCircuitBreaker(
+        threshold=cfg.circuit_breaker_threshold,
+        cooldown_seconds=cfg.circuit_breaker_cooldown_seconds,
+    )
+    adj_service = AdjFactorService(store, tdxc, emc, breaker)
+    financial_service = FinancialService(store, tdxc, emc, breaker)
+    daily_service = DailyService(store, tc, tdxc, emc, breaker)
+    realtime_service = RealtimeService(cfg, tc, sc, breaker)
+    scheduler = AfterHoursScheduler(cfg, adj_service, financial_service, daily_service)
 
     depth5_cache = Depth5Cache(ttl_seconds=cfg.depth5_cache_ttl_seconds)
     minute_cache = MinuteCache(
@@ -119,14 +151,22 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         collector.start()
+        realtime_service.start()
+        scheduler.start()
         try:
             yield
         finally:
+            scheduler.stop()
+            realtime_service.stop()
             collector.stop()
             if owns_tencent:
                 tc.close()
             if owns_sina:
                 sc.close()
+            if owns_tdx:
+                tdxc.close()
+            if owns_em:
+                emc.close()
             await authenticator.close()
 
     app = FastAPI(
@@ -147,6 +187,21 @@ def create_app(
     app.state.minute_cache = minute_cache
     app.state.collector = collector
     app.state.aggregator = agg
+    app.state.parquet_store = store
+    app.state.circuit_breaker = breaker
+    app.state.adj_service = adj_service
+    app.state.financial_service = financial_service
+    app.state.daily_service = daily_service
+    app.state.realtime_service = realtime_service
+    app.state.scheduler = scheduler
+
+    @app.exception_handler(CacheNotReadyError)
+    async def handle_cache_not_ready(_request: Request, exc: CacheNotReadyError) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc)},
+            headers={"Retry-After": str(exc.retry_after)},
+        )
 
     @app.exception_handler(ProviderRequestError)
     async def handle_provider_request_error(_request: Request, exc: ProviderRequestError) -> JSONResponse:
@@ -209,6 +264,63 @@ def create_app(
             result=decision.result,
             message=decision.message,
             expires_at=decision.expires_at,
+            capabilities=list(CAPABILITIES),
+        )
+
+    @app.post("/v1/adj-factors", response_model=ColumnarResponse)
+    async def post_adj_factors(
+        payload: AdjFactorRequest,
+        _auth: AuthDecision = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await run_in_threadpool(
+            adj_service.query,
+            symbols=payload.symbols,
+            start_date=payload.start_date,
+            end_date=payload.end_date,
+            asset_type=payload.asset_type,
+        )
+
+    @app.post("/v1/financials", response_model=ColumnarResponse)
+    async def post_financials(
+        payload: FinancialRequest,
+        _auth: AuthDecision = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await run_in_threadpool(
+            financial_service.query,
+            table=payload.table,
+            symbols=payload.symbols,
+            latest_only=payload.latest_only,
+        )
+
+    @app.get("/v1/realtime", response_model=ColumnarResponse)
+    async def get_realtime(
+        request: Request,
+        asset_type: str = Query("stock", pattern="^(stock|index|etf)$"),
+        symbols: str | None = Query(None),
+        _auth: AuthDecision = Depends(require_auth),
+    ) -> Response:
+        norm_symbols: list[str] | None = None
+        if symbols is not None:
+            raw_list = [tok.strip() for tok in symbols.split(",") if tok.strip()]
+            norm_symbols = normalize_unique_symbols(raw_list, asset_type=asset_type)
+
+        payload = realtime_service.query(asset_type=asset_type, symbols=norm_symbols)
+        etag = realtime_service.compute_etag(asset_type, norm_symbols)
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag})
+        return JSONResponse(content=payload, headers={"ETag": etag})
+
+    @app.post("/v1/daily", response_model=ColumnarResponse)
+    async def post_daily(
+        payload: DailyRequest,
+        _auth: AuthDecision = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await run_in_threadpool(
+            daily_service.query,
+            symbols=payload.symbols,
+            start_date=payload.start_date,
+            end_date=payload.end_date,
+            asset_type=payload.asset_type,
         )
 
     @app.post("/v1/depth5")

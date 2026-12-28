@@ -124,3 +124,96 @@ class SinaClient:
                 }
             )
         return bars
+
+    def fetch_realtime_batch(
+        self,
+        symbols: list[str],
+        *,
+        asset_type: str = "stock",
+    ) -> list[dict[str, object]]:
+        """Fetch real-time quotes from Sina hq.sinajs.cn as backup.
+
+        Sina returns volume in shares (股), so we divide by 100 (floor) to get lots (手).
+        Sina returns amount directly in yuan (元).
+        """
+        if not symbols:
+            return []
+        vcodes = []
+        seen: set[str] = set()
+        for s in symbols:
+            try:
+                vc = to_sina_code(s, asset_type=asset_type)
+            except ValueError:
+                continue
+            if vc not in seen:
+                seen.add(vc)
+                vcodes.append(vc)
+        if not vcodes:
+            return []
+
+        rows: list[dict[str, object]] = []
+        for i in range(0, len(vcodes), 80):
+            chunk = vcodes[i : i + 80]
+            url = f"https://hq.sinajs.cn/list={','.join(chunk)}"
+            try:
+                with self._sem:
+                    resp = self._client.get(url)
+                    resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise ProviderRequestError(f"Sina realtime failed: {exc}") from exc
+
+            for line in resp.text.splitlines():
+                m = re.match(r'^var\s+hq_str_([a-z]{2}\d{6})="([^"]*)";', line.strip())
+                if not m:
+                    continue
+                vc, payload = m.group(1), m.group(2)
+                parts = payload.split(",")
+                if len(parts) < 32:
+                    continue
+                std = from_vendor_code(vc)
+                try:
+                    name = parts[0].strip()
+                    open_px = float(parts[1])
+                    prev_close = float(parts[2])
+                    last_price = float(parts[3])
+                    high_px = float(parts[4])
+                    low_px = float(parts[5])
+                    vol_lots = int(float(parts[8]) // 100)
+                    amt_yuan = float(parts[9])
+                    dt_str = f"{parts[30]} {parts[31]}"
+                    dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+                    from datetime import timedelta, timezone
+                    ts_ms = int(dt.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+                except (ValueError, IndexError):
+                    continue
+
+                if prev_close > 0.0 and last_price > 0.0:
+                    change_amt: float | None = round(last_price - prev_close, 4)
+                    change_pct: float | None = round((last_price - prev_close) / prev_close, 6)
+                    amplitude: float | None = (
+                        round((high_px - low_px) / prev_close, 6) if high_px >= low_px and high_px > 0 else None
+                    )
+                else:
+                    change_amt = None
+                    change_pct = None
+                    amplitude = None
+
+                rows.append(
+                    {
+                        "symbol": std,
+                        "name": name,
+                        "last_price": last_price,
+                        "prev_close": prev_close,
+                        "open": open_px,
+                        "high": high_px,
+                        "low": low_px,
+                        "volume": vol_lots,
+                        "amount": amt_yuan,
+                        "change_pct": change_pct,
+                        "change_amount": change_amt,
+                        "amplitude": amplitude,
+                        "turnover_rate": None,
+                        "timestamp": ts_ms,
+                    }
+                )
+        return rows

@@ -71,6 +71,14 @@ class Settings:
     collector_enabled: bool = True
     plugin_releases_dir: str = ""
     plugin_update_rpm: int = 30
+    data_cache_dir: str = "./data/cache"
+    scheduler_enabled: bool = True
+    realtime_poll_enabled: bool = True
+    realtime_poll_interval_seconds: float = 4.0
+    upstream_timeout_seconds: float = 10.0
+    circuit_breaker_threshold: int = 3
+    circuit_breaker_cooldown_seconds: float = 120.0
+    tdx_hosts: str = ""
 
 
 def load_settings() -> Settings:
@@ -101,4 +109,20 @@ def load_settings() -> Settings:
         collector_enabled=_parse_bool(os.getenv("COLLECTOR_ENABLED"), True),
         plugin_releases_dir=os.getenv("PLUGIN_RELEASES_DIR", "").strip(),
         plugin_update_rpm=_parse_int(os.getenv("PLUGIN_UPDATE_RPM"), 30, minimum=0),
+        data_cache_dir=os.getenv("DATA_CACHE_DIR", "./data/cache").strip() or "./data/cache",
+        scheduler_enabled=_parse_bool(os.getenv("SCHEDULER_ENABLED"), True),
+        realtime_poll_enabled=_parse_bool(os.getenv("REALTIME_POLL_ENABLED"), True),
+        realtime_poll_interval_seconds=_parse_float(
+            os.getenv("REALTIME_POLL_INTERVAL_SECONDS"), 4.0, minimum=1.0
+        ),
+        upstream_timeout_seconds=_parse_float(
+            os.getenv("UPSTREAM_TIMEOUT_SECONDS"), 10.0, minimum=1.0
+        ),
+        circuit_breaker_threshold=_parse_int(
+            os.getenv("CIRCUIT_BREAKER_THRESHOLD"), 3, minimum=1
+        ),
+        circuit_breaker_cooldown_seconds=_parse_float(
+            os.getenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS"), 120.0, minimum=5.0
+        ),
+        tdx_hosts=os.getenv("TDX_HOSTS", "").strip(),
     )

@@ -17,6 +17,139 @@ MINUTE_COLUMNS: list[str] = [
     "amount",
 ]
 
+CAPABILITIES: list[str] = [
+    "minute",
+    "depth5",
+    "full_minute",
+    "adj_factor",
+    "financial",
+    "realtime",
+    "daily",
+]
+
+ADJ_FACTOR_COLUMNS: list[str] = [
+    "symbol",
+    "trade_date",
+    "ex_factor",
+    "dividend",
+    "bonus",
+    "allot",
+    "allot_price",
+    "prev_close",
+]
+
+FINANCIAL_COLUMNS_BY_TABLE: dict[str, list[str]] = {
+    "metrics": [
+        "symbol",
+        "period_end",
+        "announce_date",
+        "eps_basic",
+        "eps_diluted",
+        "bps",
+        "ocfps",
+        "roe",
+        "roe_diluted",
+        "roa",
+        "gross_margin",
+        "net_margin",
+        "debt_to_asset_ratio",
+        "revenue_yoy",
+        "net_income_yoy",
+        "operating_cash_to_revenue",
+        "inventory_turnover",
+    ],
+    "income": [
+        "symbol",
+        "period_end",
+        "announce_date",
+        "revenue",
+        "operating_cost",
+        "operating_profit",
+        "selling_expense",
+        "admin_expense",
+        "rd_expense",
+        "financial_expense",
+        "non_operating_income",
+        "non_operating_expense",
+        "total_profit",
+        "income_tax",
+        "net_income",
+        "net_income_attributable",
+        "net_income_deducted",
+        "basic_eps",
+        "diluted_eps",
+    ],
+    "balance_sheet": [
+        "symbol",
+        "period_end",
+        "announce_date",
+        "total_assets",
+        "total_current_assets",
+        "total_non_current_assets",
+        "cash_and_equivalents",
+        "accounts_receivable",
+        "inventory",
+        "fixed_assets",
+        "intangible_assets",
+        "goodwill",
+        "total_liabilities",
+        "total_current_liabilities",
+        "total_non_current_liabilities",
+        "short_term_borrowing",
+        "long_term_borrowing",
+        "accounts_payable",
+        "total_equity",
+        "equity_attributable",
+        "retained_earnings",
+        "minority_interest",
+    ],
+    "cash_flow": [
+        "symbol",
+        "period_end",
+        "announce_date",
+        "net_operating_cash_flow",
+        "net_investing_cash_flow",
+        "net_financing_cash_flow",
+        "capex",
+        "net_cash_change",
+    ],
+    "shares": [
+        "symbol",
+        "period_end",
+        "announce_date",
+        "total_shares",
+        "float_shares",
+    ],
+}
+
+REALTIME_COLUMNS: list[str] = [
+    "symbol",
+    "name",
+    "last_price",
+    "prev_close",
+    "open",
+    "high",
+    "low",
+    "volume",
+    "amount",
+    "change_pct",
+    "change_amount",
+    "amplitude",
+    "turnover_rate",
+    "timestamp",
+]
+
+DAILY_COLUMNS: list[str] = [
+    "symbol",
+    "date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+]
+
 
 class Depth5Request(BaseModel):
     """Request payload for POST /v1/depth5."""
@@ -64,6 +197,40 @@ class AuthVerifyResponse(BaseModel):
     result: str
     message: str
     expires_at: str | None = None
+    capabilities: list[str] = Field(default_factory=lambda: list(CAPABILITIES))
+
+
+class ColumnarResponse(BaseModel):
+    """Generic compact columnar JSON response."""
+
+    columns: list[str]
+    rows: list[list[Any]] = Field(default_factory=list)
+
+
+class AdjFactorRequest(BaseModel):
+    """Request payload for POST /v1/adj-factors."""
+
+    symbols: list[str] = Field(..., max_length=2500, description="Stock or ETF symbols")
+    start_date: date | None = None
+    end_date: date | None = None
+    asset_type: Literal["stock", "etf"] = "stock"
+
+
+class FinancialRequest(BaseModel):
+    """Request payload for POST /v1/financials."""
+
+    table: Literal["metrics", "income", "balance_sheet", "cash_flow", "shares"]
+    symbols: list[str] = Field(..., max_length=6500, description="Stock symbols")
+    latest_only: bool = False
+
+
+class DailyRequest(BaseModel):
+    """Request payload for POST /v1/daily."""
+
+    symbols: list[str] = Field(..., max_length=2500, description="Stock, ETF, or index symbols")
+    start_date: date | None = None
+    end_date: date | None = None
+    asset_type: Literal["stock", "etf", "index"] = "stock"
 
 
 class HealthResponse(BaseModel):

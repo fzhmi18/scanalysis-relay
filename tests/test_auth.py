@@ -450,7 +450,10 @@ def test_verify_exposes_expires_at_explicitly(
             assert resp.status_code == 200
             body = resp.json()
             assert "expires_at" in body
-            assert body == {
+            assert isinstance(body.get("capabilities"), list)
+            assert "adj_factor" in body["capabilities"]
+            assert "financial" in body["capabilities"]
+            assert {k: v for k, v in body.items() if k != "capabilities"} == {
                 "valid": True,
                 "result": "VALID",
                 "message": "API Key 校验通过",

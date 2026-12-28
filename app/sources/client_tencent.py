@@ -351,3 +351,165 @@ class TencentClient:
                 }
             )
         return bars
+
+    def fetch_realtime_batch(
+        self,
+        symbols: list[str],
+        *,
+        asset_type: str = "stock",
+    ) -> list[dict[str, object]]:
+        """Fetch real-time snapshot rows normalized to canonical units:
+
+        - `volume`: lots (手); Tencent already returns stock/ETF volume in lots.
+        - `amount`: yuan (元).
+        - `change_pct`, `amplitude`, `turnover_rate`: decimal ratios (0.0366 = 3.66%).
+        """
+        if not symbols:
+            return []
+        vcodes: list[str] = []
+        seen: set[str] = set()
+        for s in symbols:
+            try:
+                vc = to_tencent_code(s, asset_type=asset_type)
+            except ValueError:
+                continue
+            if vc not in seen:
+                seen.add(vc)
+                vcodes.append(vc)
+        if not vcodes:
+            return []
+
+        chunks = [vcodes[i : i + self._batch_size] for i in range(0, len(vcodes), self._batch_size)]
+        out: list[dict[str, object]] = []
+        with ThreadPoolExecutor(max_workers=min(self._max_workers, len(chunks))) as pool:
+            futs = []
+            for ch in chunks:
+                url = _QUOTE_URL.format(codes=",".join(ch))
+                futs.append(pool.submit(self._fetch_realtime_chunk, url))
+            for fut in as_completed(futs):
+                out.extend(fut.result())
+        return out
+
+    def _fetch_realtime_chunk(self, url: str) -> list[dict[str, object]]:
+        with self._sem:
+            resp = self._client.get(url)
+            resp.raise_for_status()
+            text = resp.text
+        rows: list[dict[str, object]] = []
+        for match in _LINE_RE.finditer(text):
+            vc, payload = match.group(1), match.group(2)
+            parts = payload.split("~")
+            if len(parts) < 35:
+                continue
+            std = from_vendor_code(vc)
+            name = parts[1].strip()
+            last_price = _safe_float(parts[3], 0.0)
+            prev_close = _safe_float(parts[4], 0.0)
+            open_px = _safe_float(parts[5], 0.0)
+            high_px = _safe_float(parts[33], last_price) if len(parts) > 33 and parts[33] else last_price
+            low_px = _safe_float(parts[34], last_price) if len(parts) > 34 and parts[34] else last_price
+            raw_vol = _safe_float(parts[36], 0.0) if len(parts) > 36 and parts[36] else _safe_float(parts[6], 0.0)
+            amt_yuan = _parse_cum_amount(parts)
+            # Tencent returns STAR Market (688/689) volume in shares instead of lots (手)
+            code = std.split(".", 1)[0]
+            if code.startswith(("688", "689")):
+                vol_lots = int(raw_vol // 100)
+            else:
+                vol_lots = int(raw_vol)
+
+            if prev_close > 0.0 and last_price > 0.0:
+                change_amt: float | None = round(last_price - prev_close, 4)
+                change_pct: float | None = round((last_price - prev_close) / prev_close, 6)
+                amplitude: float | None = (
+                    round((high_px - low_px) / prev_close, 6) if high_px >= low_px and high_px > 0 else None
+                )
+            else:
+                change_amt = None
+                change_pct = None
+                amplitude = None
+
+            turnover_raw = _safe_float(parts[38], -1.0) if len(parts) > 38 and parts[38] else -1.0
+            turnover_rate = round(turnover_raw / 100.0, 6) if turnover_raw >= 0.0 else None
+            _, ts_ms = _parse_beijing_ts(parts[30])
+
+            rows.append(
+                {
+                    "symbol": std,
+                    "name": name,
+                    "last_price": last_price,
+                    "prev_close": prev_close,
+                    "open": open_px,
+                    "high": high_px,
+                    "low": low_px,
+                    "volume": vol_lots,
+                    "amount": amt_yuan,
+                    "change_pct": change_pct,
+                    "change_amount": change_amt,
+                    "amplitude": amplitude,
+                    "turnover_rate": turnover_rate,
+                    "timestamp": ts_ms,
+                }
+            )
+        return rows
+
+    def fetch_daily_unadjusted(
+        self,
+        symbol: str,
+        *,
+        asset_type: str = "stock",
+        limit: int = 800,
+    ) -> list[dict[str, object]]:
+        """Fetch unadjusted daily bars from Tencent fqkline endpoint.
+
+        Tencent returns daily volume in lots (手) and amount in 10,000 yuan (万元).
+        """
+        tc_code = to_tencent_code(symbol, asset_type=asset_type)
+        std = from_vendor_code(tc_code)
+        try:
+            with self._sem:
+                resp = self._client.get(
+                    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                    params={"param": f"{tc_code},day,,,{limit},"},
+                )
+                resp.raise_for_status()
+                body = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderRequestError(f"Tencent daily failed for {std}: {exc}") from exc
+
+        node = (body.get("data") or {}).get(tc_code) or {}
+        raw_days = node.get("day") or []
+        bars: list[dict[str, object]] = []
+        for item in raw_days:
+            if not isinstance(item, list) or len(item) < 6:
+                continue
+            dt_str = str(item[0]).strip()[:10]
+            try:
+                o = float(item[1])
+                c = float(item[2])
+                h = float(item[3])
+                l = float(item[4])
+                vol_lots = int(float(item[5]))
+            except (TypeError, ValueError):
+                continue
+            if c <= 0:
+                continue
+            amt_yuan: float | None = None
+            if len(item) >= 9:
+                try:
+                    amt_wan = float(item[8])
+                    amt_yuan = round(amt_wan * 10000.0, 2)
+                except (TypeError, ValueError):
+                    amt_yuan = None
+            bars.append(
+                {
+                    "symbol": std,
+                    "date": dt_str,
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": vol_lots,
+                    "amount": amt_yuan,
+                }
+            )
+        return bars
