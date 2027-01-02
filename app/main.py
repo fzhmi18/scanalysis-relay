@@ -215,7 +215,7 @@ def create_app(
 
     app = FastAPI(
         title="scanalysis-relay",
-        version="0.2.0",
+        version="0.2.1",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
