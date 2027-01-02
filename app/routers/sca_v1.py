@@ -1,4 +1,4 @@
-"""Isolated TickFlow v1 API; legacy route handlers and error handlers are untouched."""
+"""Isolated SCA v1 market data API; legacy route handlers and error handlers are untouched."""
 from __future__ import annotations
 
 import logging
@@ -21,7 +21,7 @@ from ..services.realtime_service import DEFAULT_INDEX_UNIVERSE
 from ..sources.errors import ProviderRequestError
 from ..sources.symbols import normalize_symbol
 from ..storage.atomic_parquet import CacheNotReadyError
-from .tickflow_contracts import (
+from .sca_v1_contracts import (
     adjusted,
     beijing,
     compact,
@@ -36,19 +36,19 @@ UNIVERSES = {"CN_Equity_A": ("A股", "equity", "stock"),
              "CN_ETF": ("ETF", "etf", "etf"), "CN_Index": ("指数", "index", "index")}
 
 
-class TickFlowError(Exception):
+class ScaV1Error(Exception):
     def __init__(self, code: str, message: str, status: int = 400):
         self.code, self.message, self.status = code, message, status
 
 
-class TickFlowRoute(APIRoute):
+class ScaV1Route(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def isolated(request: Request):
             try:
                 return await handler(request)
-            except TickFlowError as exc:
+            except ScaV1Error as exc:
                 return JSONResponse({"code": exc.code, "message": exc.message}, status_code=exc.status)
             except (RequestValidationError, ValidationError, ValueError, TypeError, OverflowError):
                 return JSONResponse({"code": "INVALID_ARGUMENT", "message": "Invalid request parameters"}, status_code=400)
@@ -63,7 +63,7 @@ class TickFlowRoute(APIRoute):
             except ProviderRequestError:
                 return JSONResponse({"code": "UPSTREAM_ERROR", "message": "Market data source unavailable"}, status_code=502)
             except Exception as exc:  # noqa: BLE001 -- sanitized API boundary logging
-                logger.error("TickFlow request failed (%s)", type(exc).__name__)
+                logger.error("SCA v1 request failed (%s)", type(exc).__name__)
                 return JSONResponse({"code": "INTERNAL_ERROR", "message": "Internal service error"}, status_code=500)
         return isolated
 
@@ -119,14 +119,14 @@ def asset(symbol: str) -> str:
 
 def symbols_normalized(raw: list[str], *, allow_universe: bool = False) -> list[str]:
     if not raw or (not allow_universe and len(raw) > 6000):
-        raise TickFlowError("INVALID_SYMBOLS", "Provide between 1 and 6000 symbols")
+        raise ScaV1Error("INVALID_SYMBOLS", "Provide between 1 and 6000 symbols")
     try:
         return list(dict.fromkeys(normalize_symbol(s, asset_type=asset(s)) for s in raw))
     except ValueError:
-        raise TickFlowError("INVALID_SYMBOL", "Invalid CN symbol") from None
+        raise ScaV1Error("INVALID_SYMBOL", "Invalid CN symbol") from None
 
 
-class TickFlowAdapter:
+class ScaV1Adapter:
     def __init__(self, state):
         self.state = state
         self._stopped = threading.Event()
@@ -134,7 +134,7 @@ class TickFlowAdapter:
 
     def universe(self, universe_id: str) -> dict:
         if universe_id not in UNIVERSES:
-            raise TickFlowError("UNIVERSE_NOT_FOUND", "Unknown universe", 404)
+            raise ScaV1Error("UNIVERSE_NOT_FOUND", "Unknown universe", 404)
         name, category, kind = UNIVERSES[universe_id]
         resolver = self.state.universe_resolver
         fetch = {"stock": resolver.discover_stock_universe, "etf": resolver.discover_etf_universe,
@@ -249,7 +249,7 @@ class TickFlowAdapter:
         kind = asset(sym)
         adjust = {"qfq": "forward", "hfq": "backward"}.get(options.adjust, options.adjust)
         if intraday and period in ("1d", "1w", "1M"):
-            raise TickFlowError("INVALID_PERIOD", "Intraday requires a minute period")
+            raise ScaV1Error("INVALID_PERIOD", "Intraday requires a minute period")
         if period in ("1d", "1w", "1M"):
             raw = objects(self.state.daily_service.query_on_demand(symbols=[sym], asset_type=kind))
             rows = [{**r, "timestamp": utc_ms(r["date"])} for r in raw]
@@ -284,10 +284,10 @@ class TickFlowAdapter:
 
 
 def create_router(require_auth: Callable) -> APIRouter:
-    router = APIRouter(prefix="/v1", route_class=TickFlowRoute, dependencies=[Depends(require_auth)])
+    router = APIRouter(prefix="/v1", route_class=ScaV1Route, dependencies=[Depends(require_auth)])
 
-    def adapter(request: Request) -> TickFlowAdapter:
-        return request.app.state.tickflow_adapter
+    def adapter(request: Request) -> ScaV1Adapter:
+        return request.app.state.sca_v1_adapter
 
     @router.get("/exchanges")
     async def exchanges(request: Request):
@@ -333,7 +333,7 @@ def create_router(require_auth: Callable) -> APIRouter:
         sym = symbols_normalized([symbol])[0]
         data = await run_in_threadpool(adapter(request).depth, [sym])
         if sym not in data:
-            raise TickFlowError("SYMBOL_NOT_FOUND", "Depth unavailable", 404)
+            raise ScaV1Error("SYMBOL_NOT_FOUND", "Depth unavailable", 404)
         return {"data": data[sym]}
 
     @router.post("/depth/batch")
@@ -358,9 +358,9 @@ def create_router(require_auth: Callable) -> APIRouter:
                          start_date: date | None = None, end_date: date | None = None):
         table = table.replace("-", "_")
         if table not in ("metrics", "income", "balance_sheet", "cash_flow", "shares"):
-            raise TickFlowError("INVALID_TABLE", "Unknown financial table", 404)
+            raise ScaV1Error("INVALID_TABLE", "Unknown financial table", 404)
         if start_date and end_date and start_date > end_date:
-            raise TickFlowError("INVALID_ARGUMENT", "Invalid date range")
+            raise ScaV1Error("INVALID_ARGUMENT", "Invalid date range")
         syms = symbols_normalized(split(symbols))
         payload = await run_in_threadpool(request.app.state.financial_service.query, table=table, symbols=syms, latest_only=False)
         data = {s: [] for s in syms}

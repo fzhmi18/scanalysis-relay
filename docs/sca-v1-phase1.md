@@ -1,8 +1,8 @@
-# TickFlow Phase 1 compatibility
+# SCA v1 Phase 1 compatibility
 
 The existing Scanalysis endpoints keep their column/row payloads, validation,
-cache-not-ready behavior, and `{"detail": ...}` errors. TickFlow endpoints use
-`app/routers/tickflow.py`, its own APIRoute error boundary, and `{"data": ...}`
+cache-not-ready behavior, and `{"detail": ...}` errors. SCA v1 endpoints use
+`app/routers/sca_v1.py`, its own APIRoute error boundary, and `{"data": ...}`
 success envelopes. No global exception handler was added or changed.
 
 ## Authentication
@@ -89,7 +89,7 @@ universe provider call may finish after shutdown starts.
 - [API introduction](https://docs.tickflow.org/zh-Hans/api-reference/introduction):
   x-api-key authentication.
 
-Offline regression coverage lives in tests/test_tickflow_compat.py and the
+Offline regression coverage lives in tests/test_sca_v1.py and the
 additional authentication cases in tests/test_auth.py. Original test assertions
 are unchanged. In environments without Ruff, run the installed Flake8/Pyflakes
 correctness rules and compileall; existing unrelated unused imports are kept.
@@ -105,11 +105,11 @@ correctness rules and compileall; existing unrelated unused imports are kept.
 - app/sources/client_sina.py: minute scale parameter, unchanged default scale.
 - app/sources/client_tencent.py: stock/ETF depth dispatch.
 - app/routers/__init__.py: router package.
-- app/routers/tickflow.py: TickFlow routes, isolated errors, adapters.
-- app/routers/tickflow_contracts.py: explicit time/unit/adjustment/resampling boundaries.
+- app/routers/sca_v1.py: SCA v1 routes, isolated errors, adapters.
+- app/routers/sca_v1_contracts.py: explicit time/unit/adjustment/resampling boundaries.
 - tests/test_auth.py: appended dual-header regression cases.
-- tests/test_tickflow_compat.py: offline end-to-end and numerical contracts.
-- docs/tickflow-phase1.md: contracts, limits, references and validation record.
+- tests/test_sca_v1.py: offline end-to-end and numerical contracts.
+- docs/sca-v1-phase1.md: contracts, limits, references and validation record.
 
 ## Validation record
 

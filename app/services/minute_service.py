@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from ..cache import MinuteCache, normalize_unique_symbols, to_beijing_naive
-from ..routers.tickflow_contracts import from_ms, resample, utc_ms
+from ..routers.sca_v1_contracts import from_ms, resample, utc_ms
 from ..sources.errors import ProviderRequestError
 from ..storage.minute_archive import minute_frame
 

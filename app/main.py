@@ -190,7 +190,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if cfg.realtime_poll_enabled or cfg.collector_enabled:
-            bootstrap = threading.Thread(target=_app.state.tickflow_adapter.initialize,
+            bootstrap = threading.Thread(target=_app.state.sca_v1_adapter.initialize,
                                          name="scanalysis-universe-bootstrap", daemon=True)
             bootstrap.start()
         collector.start()
@@ -199,7 +199,7 @@ def create_app(
         try:
             yield
         finally:
-            _app.state.tickflow_adapter.stop()
+            _app.state.sca_v1_adapter.stop()
             scheduler.stop()
             realtime_service.stop()
             collector.stop()
@@ -522,9 +522,9 @@ def create_app(
             headers=headers,
         )
 
-    from .routers.tickflow import TickFlowAdapter, create_router
+    from .routers.sca_v1 import ScaV1Adapter, create_router
 
-    app.state.tickflow_adapter = TickFlowAdapter(app.state)
+    app.state.sca_v1_adapter = ScaV1Adapter(app.state)
     app.include_router(create_router(require_auth))
     return app
 

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app.cache import MinuteCache
 from app.config import Settings
 from app.main import create_app
-from app.routers.tickflow_contracts import resample, utc_ms
+from app.routers.sca_v1_contracts import resample, utc_ms
 from app.services.minute_service import MinuteService
 from app.sources.circuit_breaker import SourceCircuitBreaker
 from app.storage.minute_archive import MinuteArchiveStore, minute_frame

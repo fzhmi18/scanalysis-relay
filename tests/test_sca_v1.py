@@ -1,4 +1,4 @@
-"""Offline TickFlow API contract and numerical boundary regression tests."""
+"""Offline SCA v1 API contract and numerical boundary regression tests."""
 from __future__ import annotations
 
 import logging
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app.cache import MinuteCache
 from app.config import Settings
 from app.main import create_app
-from app.routers.tickflow_contracts import adjusted, resample, utc_ms
+from app.routers.sca_v1_contracts import adjusted, resample, utc_ms
 from app.schemas import FINANCIAL_COLUMNS_BY_TABLE
 from app.services.on_demand import OnDemandCache
 from app.sources.client_sina import SinaClient
@@ -109,7 +109,7 @@ def test_metadata_and_universe_contract(api):
     assert [u["id"] for u in universes] == ["CN_Equity_A", "CN_ETF", "CN_Index"]
     assert all("symbols" not in u for u in universes)
     assert client.get("/v1/universes/CN_ETF").json()["data"]["symbols"] == [ETF]
-    app.state.tickflow_adapter.initialize()
+    app.state.sca_v1_adapter.initialize()
     assert app.state.collector.universe_symbols() == []
     assert app.state.realtime_service._universes["stock"] == ["000001.SZ", STOCK, "920001.BJ"]
 
@@ -267,7 +267,7 @@ def test_intraday_restart_backfill_and_collector_bar_end(api, monkeypatch):
                                          ("/v1/financials/metrics", {"symbols": STOCK, "start_date": "bad"}),
                                          ("/v1/klines", {"symbol": STOCK, "count": -1}),
                                          ("/v1/klines", {"symbol": STOCK, "start_time": 2, "end_time": 1})])
-def test_tickflow_validation_error_isolation(api, path, params):
+def test_sca_v1_validation_error_isolation(api, path, params):
     client, _, _, _ = api
     r = client.get(path, params=params)
     assert r.status_code in (400, 404), r.text
@@ -520,11 +520,11 @@ def test_startup_discovers_universes_without_scheduler(tmp_path, monkeypatch):
                      auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"valid": True, "result": "VALID"}))),
                      tencent_client=market, sina_client=market, tdx_client=market, eastmoney_client=market)
     initialized = threading.Event()
-    original = app.state.tickflow_adapter.initialize
+    original = app.state.sca_v1_adapter.initialize
     def initialize():
         original()
         initialized.set()
-    monkeypatch.setattr(app.state.tickflow_adapter, "initialize", initialize)
+    monkeypatch.setattr(app.state.sca_v1_adapter, "initialize", initialize)
     with TestClient(app):
         assert initialized.wait(3)
         assert app.state.realtime_service._universes["etf"] == [ETF]
@@ -609,6 +609,6 @@ def test_universe_expansion_is_not_limited_by_explicit_symbol_batch_size(api, mo
     _, app, _, _ = api
     large_universe = [f"{600000+i}.SH" for i in range(6100)]
     monkeypatch.setattr(app.state.universe_resolver, "discover_stock_universe", lambda: large_universe)
-    selected = app.state.tickflow_adapter.select(None, ["CN_Equity_A", "CN_ETF"])
+    selected = app.state.sca_v1_adapter.select(None, ["CN_Equity_A", "CN_ETF"])
     assert len(selected) == 6101
     assert selected[-1] == ETF

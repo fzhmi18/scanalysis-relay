@@ -1,4 +1,4 @@
-"""Explicit TickFlow boundary conversions. Internal prices remain unadjusted.
+"""Explicit SCA v1 boundary conversions. Internal prices remain unadjusted.
 
 CN volume is lots (手), amount is CNY, financial ratios are percentage points.
 Naive provider times are Beijing time. Minute timestamps denote BAR_END.
