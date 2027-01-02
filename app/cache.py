@@ -5,16 +5,18 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from .sources.errors import ProviderRequestError
 from .sources.symbols import normalize_symbol
 
 logger = logging.getLogger(__name__)
 
 _BJ_TZ = timezone(timedelta(hours=8))
 _MISSING = object()
+_MINUTE_FETCH_MAX_WORKERS = 4
 
 
 def to_beijing_naive(value: datetime | date | None, *, is_end: bool = False) -> datetime | None:
@@ -182,6 +184,47 @@ class MinuteCache:
             self._hist_index_cache.clear()
             self._today_cache.clear()
 
+    def _peek_history_locked(
+        self,
+        symbol: str,
+        asset_type: str,
+        now: float,
+    ) -> list[dict] | None:
+        if self._history_ttl <= 0:
+            return None
+        key = (symbol, asset_type)
+        idx_entry = self._hist_index_cache.get(key)
+        if idx_entry is None:
+            return None
+        idx_exp, trade_dates = idx_entry
+        if now >= idx_exp:
+            return None
+        bars: list[dict] = []
+        for td in trade_dates:
+            day_entry = self._hist_day_cache.get((symbol, asset_type, td))
+            if day_entry is None or now >= day_entry[0]:
+                return None
+            bars.extend(day_entry[1])
+        return bars
+
+    def _peek_today_locked(
+        self,
+        symbol: str,
+        asset_type: str,
+        now: float,
+    ) -> list[dict] | None:
+        if self._today_ttl <= 0:
+            return None
+        key = (symbol, asset_type)
+        entry = self._today_cache.get(key)
+        if entry is None:
+            return None
+        exp, bars = entry
+        if now < exp:
+            return bars
+        del self._today_cache[key]
+        return None
+
     def get_history_bars(
         self,
         symbol: str,
@@ -195,21 +238,9 @@ class MinuteCache:
         own_fut: Future[list[dict]] | None = None
 
         with self._lock:
-            if self._history_ttl > 0:
-                idx_entry = self._hist_index_cache.get(key)
-                if idx_entry is not None:
-                    idx_exp, trade_dates = idx_entry
-                    if now < idx_exp:
-                        bars: list[dict] = []
-                        all_valid = True
-                        for td in trade_dates:
-                            day_entry = self._hist_day_cache.get((symbol, asset_type, td))
-                            if day_entry is None or now >= day_entry[0]:
-                                all_valid = False
-                                break
-                            bars.extend(day_entry[1])
-                        if all_valid:
-                            return bars
+            cached = self._peek_history_locked(symbol, asset_type, now)
+            if cached is not None:
+                return cached
 
             existing = self._hist_inflight.get(key)
             if existing is not None:
@@ -260,13 +291,9 @@ class MinuteCache:
         own_fut: Future[list[dict]] | None = None
 
         with self._lock:
-            if self._today_ttl > 0:
-                entry = self._today_cache.get(key)
-                if entry is not None:
-                    exp, bars = entry
-                    if now < exp:
-                        return bars
-                    del self._today_cache[key]
+            cached = self._peek_today_locked(symbol, asset_type, now)
+            if cached is not None:
+                return cached
 
             existing = self._today_inflight.get(key)
             if existing is not None:
@@ -318,12 +345,80 @@ class MinuteCache:
             and (end_dt is None or end_dt.date() >= today_bj)
         )
         need_history = start_dt is None or start_dt.date() < today_bj
+        if not need_history and not need_today:
+            return []
+
+        now = time.monotonic()
+        hist_by_sym: dict[str, list[dict]] = {}
+        today_by_sym: dict[str, list[dict]] = {}
+        missed_symbols: list[str] = []
+
+        with self._lock:
+            for sym in norm_symbols:
+                sym_missed = False
+                if need_history:
+                    cached_hist = self._peek_history_locked(sym, asset_type, now)
+                    if cached_hist is not None:
+                        hist_by_sym[sym] = cached_hist
+                    else:
+                        sym_missed = True
+                if need_today:
+                    cached_today = self._peek_today_locked(sym, asset_type, now)
+                    if cached_today is not None:
+                        today_by_sym[sym] = cached_today
+                    else:
+                        sym_missed = True
+                if sym_missed:
+                    missed_symbols.append(sym)
+
+        failed_symbols: dict[str, Exception] = {}
+        if missed_symbols:
+            def _fetch_symbol(sym: str) -> tuple[list[dict] | None, list[dict] | None]:
+                h_bars: list[dict] | None = None
+                t_bars: list[dict] | None = None
+                if need_history and sym not in hist_by_sym:
+                    h_bars = self.get_history_bars(sym, asset_type, sina_fetcher)
+                if need_today and sym not in today_by_sym:
+                    t_bars = self.get_today_bars(sym, asset_type, tencent_fetcher)
+                return h_bars, t_bars
+
+            with ThreadPoolExecutor(max_workers=_MINUTE_FETCH_MAX_WORKERS) as pool:
+                fut_by_sym = {sym: pool.submit(_fetch_symbol, sym) for sym in missed_symbols}
+                for sym in missed_symbols:
+                    try:
+                        h_bars, t_bars = fut_by_sym[sym].result()
+                        if h_bars is not None:
+                            hist_by_sym[sym] = h_bars
+                        if t_bars is not None:
+                            today_by_sym[sym] = t_bars
+                    except Exception as exc:  # noqa: BLE001
+                        failed_symbols[sym] = exc
+
+        if failed_symbols:
+            is_systematic = (len(failed_symbols) == len(norm_symbols)) or (
+                len(missed_symbols) >= 2 and len(failed_symbols) == len(missed_symbols)
+            )
+            if is_systematic:
+                first_exc = next(iter(failed_symbols.values()))
+                if isinstance(first_exc, ProviderRequestError):
+                    raise first_exc
+                raise ProviderRequestError(f"Minute batch upstream failure: {first_exc}") from first_exc
+            for sym, exc in failed_symbols.items():
+                logger.warning(
+                    "Skipping symbol %s in minute batch (%d/%d failed): %s",
+                    sym,
+                    len(failed_symbols),
+                    len(norm_symbols),
+                    exc,
+                )
 
         out: list[dict] = []
         for sym in norm_symbols:
+            if sym in failed_symbols:
+                continue
             merged: dict[datetime, dict] = {}
             if need_history:
-                for bar in self.get_history_bars(sym, asset_type, sina_fetcher):
+                for bar in hist_by_sym.get(sym, ()):
                     dt = to_beijing_naive(bar["datetime"])
                     assert dt is not None
                     if start_dt is not None and dt < start_dt:
@@ -333,7 +428,7 @@ class MinuteCache:
                     merged[dt] = {**bar, "symbol": sym, "datetime": dt}
 
             if need_today:
-                for bar in self.get_today_bars(sym, asset_type, tencent_fetcher):
+                for bar in today_by_sym.get(sym, ()):
                     dt = to_beijing_naive(bar["datetime"])
                     assert dt is not None
                     if start_dt is not None and dt < start_dt:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -22,6 +23,8 @@ _SINA_DAILY_URL = (
     "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 )
 _JSONP_RE = re.compile(r"=\s*\((.*)\)\s*;?\s*$", re.DOTALL)
+_MINUTE_MAX_RETRIES = 2
+_MINUTE_RETRY_BASE_DELAY = 0.4
 
 _DEFAULT_HEADERS = {
     "User-Agent": (
@@ -40,6 +43,18 @@ def _extract_json_payload(text: str) -> str:
     if m:
         return m.group(1).strip()
     raise ValueError("Unrecognized Sina JSONP response format")
+
+
+def _is_retryable_sina_error(exc: Exception) -> bool:
+    """Return True only for timeouts, connection/transport errors, or HTTP 5xx."""
+    if isinstance(exc, httpx.TimeoutException):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else 0
+        return 500 <= status < 600
+    if isinstance(exc, httpx.TransportError):
+        return True
+    return False
 
 
 class SinaClient:
@@ -150,29 +165,64 @@ class SinaClient:
         """Fetch recent 1m bars (up to ~5 trading days) for a single symbol.
 
         Sina returns volume in shares (股); converted to lots (手 = shares / 100).
-        Sina does not provide turnover amount, so `amount` is set to `None`.
+        Turnover `amount` is parsed in yuan (元) when provided by Sina, or `None` if absent.
+        Retries up to 2 times with exponential backoff on timeout, transport error, or HTTP 5xx.
         """
         sina_code = to_sina_code(symbol, asset_type=asset_type)
         std_symbol = from_vendor_code(sina_code)
 
-        try:
-            with self._sem:
-                resp = self._client.get(
-                    _SINA_KLINE_URL,
-                    params={
-                        "symbol": sina_code,
-                        "scale": "1",
-                        "ma": "no",
-                        "datalen": str(datalen),
-                    },
-                )
-                resp.raise_for_status()
-                raw_json = _extract_json_payload(resp.text)
-                data = json.loads(raw_json)
-        except httpx.HTTPError as exc:
-            raise ProviderRequestError(f"Sina minute request failed for {std_symbol}: {exc}") from exc
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise ProviderRequestError(f"Sina minute invalid response for {std_symbol}: {exc}") from exc
+        data: object = None
+        for attempt in range(_MINUTE_MAX_RETRIES + 1):
+            try:
+                with self._sem:
+                    resp = self._client.get(
+                        _SINA_KLINE_URL,
+                        params={
+                            "symbol": sina_code,
+                            "scale": "1",
+                            "ma": "no",
+                            "datalen": str(datalen),
+                        },
+                    )
+                    resp.raise_for_status()
+                    raw_json = _extract_json_payload(resp.text)
+                    data = json.loads(raw_json)
+                break
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else None
+                if attempt < _MINUTE_MAX_RETRIES and _is_retryable_sina_error(exc):
+                    delay = _MINUTE_RETRY_BASE_DELAY * (2**attempt)
+                    logger.warning(
+                        "Sina minute HTTP %s for %s (retry %d/%d in %.1fs)",
+                        status_code,
+                        std_symbol,
+                        attempt + 1,
+                        _MINUTE_MAX_RETRIES,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise ProviderRequestError(
+                    f"Sina minute request failed for {std_symbol}: {exc}",
+                    status_code=status_code,
+                ) from exc
+            except httpx.HTTPError as exc:
+                if attempt < _MINUTE_MAX_RETRIES and _is_retryable_sina_error(exc):
+                    delay = _MINUTE_RETRY_BASE_DELAY * (2**attempt)
+                    logger.warning(
+                        "Sina minute %s for %s (retry %d/%d in %.1fs): %s",
+                        type(exc).__name__,
+                        std_symbol,
+                        attempt + 1,
+                        _MINUTE_MAX_RETRIES,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise ProviderRequestError(f"Sina minute request failed for {std_symbol}: {exc}") from exc
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise ProviderRequestError(f"Sina minute invalid response for {std_symbol}: {exc}") from exc
 
         if data is None:
             return []
@@ -197,6 +247,15 @@ class SinaClient:
                 continue
             if close_px <= 0.0:
                 continue
+            raw_amt = item.get("amount")
+            amt_yuan: float | None = None
+            if raw_amt is not None and raw_amt != "":
+                try:
+                    parsed_amt = float(raw_amt)
+                    if math.isfinite(parsed_amt) and parsed_amt >= 0.0:
+                        amt_yuan = parsed_amt
+                except (TypeError, ValueError):
+                    amt_yuan = None
             bars.append(
                 {
                     "symbol": std_symbol,
@@ -206,7 +265,7 @@ class SinaClient:
                     "low": low_px,
                     "close": close_px,
                     "volume": max(0.0, vol_shares / 100.0),
-                    "amount": None,
+                    "amount": amt_yuan,
                 }
             )
         return bars
