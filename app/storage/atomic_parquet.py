@@ -192,17 +192,16 @@ class AtomicParquetStore:
                         else:
                             logger.error(msg)
                             raise QualityGateError(msg)
-                if min_row_ratio is not None and prev_df.height > 0:
-                    if clean_df.height < int(prev_df.height * min_row_ratio):
-                        msg = (
-                            f"[{name}] 有效行数骤降 ({clean_df.height} < {prev_df.height} * {min_row_ratio:.2f})，"
-                            f"保留上一版有效缓存 (source={source})"
-                        )
-                        if force:
-                            logger.warning("%s -- 已由 force=True 显式放行覆盖", msg)
-                        else:
-                            logger.error(msg)
-                            raise QualityGateError(msg)
+                if (min_row_ratio is not None and prev_df.height > 0) and (clean_df.height < int(prev_df.height * min_row_ratio)):
+                    msg = (
+                        f"[{name}] 有效行数骤降 ({clean_df.height} < {prev_df.height} * {min_row_ratio:.2f})，"
+                        f"保留上一版有效缓存 (source={source})"
+                    )
+                    if force:
+                        logger.warning("%s -- 已由 force=True 显式放行覆盖", msg)
+                    else:
+                        logger.error(msg)
+                        raise QualityGateError(msg)
 
             if validator is not None:
                 validator(clean_df, prev_df)

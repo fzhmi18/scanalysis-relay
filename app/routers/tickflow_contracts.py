@@ -6,7 +6,7 @@ Naive provider times are Beijing time. Minute timestamps denote BAR_END.
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 
 BJ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 KLINE_FIELDS = ("timestamp", "open", "high", "low", "close", "volume", "amount")
@@ -25,7 +25,7 @@ def utc_ms(value: str | date | datetime) -> int:
 
 
 def from_ms(value: int | None) -> datetime | None:
-    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).astimezone(BJ) if value is not None else None
+    return datetime.fromtimestamp(value / 1000, tz=UTC).astimezone(BJ) if value is not None else None
 
 
 def objects(payload: dict) -> list[dict]:

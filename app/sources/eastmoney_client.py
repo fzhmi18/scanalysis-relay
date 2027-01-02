@@ -1,12 +1,11 @@
 """Eastmoney HTTP client for dividends/splits, financial reports, announce dates, and unadjusted daily bars."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
 import threading
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
 import httpx
@@ -137,10 +136,12 @@ class EastmoneyClient:
         asset_type: str,
         page_size: int = 100,
         max_pages: int = 100,
-    ) -> list[str]:
+        metadata: bool = False,
+    ) -> list:
         """Paginate Eastmoney push2 clist endpoint and return normalized symbols."""
         seen: set[str] = set()
         symbols: list[str] = []
+        records: list[dict] = []
         total_expected: int | None = None
         for page in range(1, max_pages + 1):
             params = {
@@ -152,7 +153,7 @@ class EastmoneyClient:
                 "invt": 2,
                 "fid": "f12",
                 "fs": fs,
-                "fields": "f12,f13",
+                "fields": "f12,f13,f14,f26,f100",
             }
             try:
                 resp = self._client.get(_CLIST_URL, params=params)
@@ -198,13 +199,23 @@ class EastmoneyClient:
                 if std not in seen:
                     seen.add(std)
                     symbols.append(std)
+                    records.append({"symbol": std, "name": item.get("f14"),
+                                    "listing_date": item.get("f26"),
+                                    "industry": item.get("f100"), "instrument_type": asset_type})
                     added_in_page += 1
 
             if added_in_page == 0:
                 break
             if total_expected is not None and len(symbols) >= total_expected:
                 break
-        return sorted(symbols)
+        return sorted(records, key=lambda r: r["symbol"]) if metadata else sorted(symbols)
+
+    def fetch_instruments(self) -> list[dict]:
+        rows = []
+        for kind, fs in (("stock", "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"),
+                         ("etf", "b:MK0021,b:MK0022,b:MK0023,b:MK0024")):
+            rows.extend(self._query_clist(fs=fs, asset_type=kind, metadata=True))
+        return rows
 
     def fetch_stock_list(self) -> list[str]:
         """Fetch full A-share stock list (SH/SZ/BJ) from Eastmoney."""

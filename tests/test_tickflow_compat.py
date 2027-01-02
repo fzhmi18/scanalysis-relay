@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -28,8 +28,8 @@ DAY = "2026-12-28"
 
 
 def bar(sym=STOCK, dt=DAY + "T09:31:00", price=10., volume=2., amount=2000.):
-    return dict(symbol=sym, datetime=datetime.fromisoformat(dt), open=price, high=price+1, low=price-1,
-                close=price+.5, volume=volume, amount=amount)
+    return {"symbol": sym, "datetime": datetime.fromisoformat(dt), "open": price, "high": price+1, "low": price-1,
+                "close": price+.5, "volume": volume, "amount": amount}
 
 
 class FakeMarket:
@@ -49,22 +49,22 @@ class FakeMarket:
         return [ETF]
 
     def fetch_depth_batch(self, symbols):
-        return {s: dict(asks=[[10.1+i, i+1] for i in range(5)],
-                        bids=[[10.-i, i+2] for i in range(5)],
-                        ask_volumes=[1, 2, 3, 4, 5], bid_volumes=[2, 3, 4, 5, 6],
-                        timestamp=utc_ms(DAY + "T10:00:00")) for s in symbols}
+        return {s: {"asks": [[10.1+i, i+1] for i in range(5)],
+                        "bids": [[10.-i, i+2] for i in range(5)],
+                        "ask_volumes": [1, 2, 3, 4, 5], "bid_volumes": [2, 3, 4, 5, 6],
+                        "timestamp": utc_ms(DAY + "T10:00:00")} for s in symbols}
 
     def fetch_realtime_batch(self, symbols, *, asset_type="stock"):
         self.quote_calls.append((asset_type, tuple(symbols)))
-        return [dict(symbol=s, name=None, last_price=10., prev_close=9., open=9., high=11., low=8.,
-                     volume=123, amount=123000., timestamp=utc_ms(DAY + "T10:00:00")) for s in symbols]
+        return [{"symbol": s, "name": None, "last_price": 10., "prev_close": 9., "open": 9., "high": 11., "low": 8.,
+                     "volume": 123, "amount": 123000., "timestamp": utc_ms(DAY + "T10:00:00")} for s in symbols]
 
     def fetch_quotes_batch(self, symbols, asset_type="stock"):
         return {}
 
     def fetch_daily_unadjusted(self, symbol, *, asset_type="stock", **kwargs):
         self.daily_calls.append((symbol, asset_type))
-        return [dict(symbol=symbol, date=dt, open=p, high=p+2, low=p-1, close=p+1, volume=100, amount=100000.)
+        return [{"symbol": symbol, "date": dt, "open": p, "high": p+2, "low": p-1, "close": p+1, "volume": 100, "amount": 100000.}
                 for dt, p in [("2026-12-24", 20.), ("2026-12-25", 22.),
                               (DAY, 12.), ("2026-12-29", 14.), ("2027-01-04", 16.)]]
 
@@ -93,8 +93,8 @@ def api(tmp_path):
                      tencent_client=market, sina_client=market, tdx_client=market, eastmoney_client=market)
     for kind, sym in (("stock", STOCK), ("etf", ETF)):
         app.state.adj_service.publish_events([
-            dict(symbol=sym, trade_date=DAY, ex_factor=2., prev_close=24.,
-                 dividend=0., bonus=1., allot=0., allot_price=0.)], asset_type=kind, source="test")
+            {"symbol": sym, "trade_date": DAY, "ex_factor": 2., "prev_close": 24.,
+                 "dividend": 0., "bonus": 1., "allot": 0., "allot_price": 0.}], asset_type=kind, source="test")
     with TestClient(app) as client:
         client.headers.update(AUTH)
         yield client, app, market, auth_calls
@@ -104,7 +104,7 @@ def test_metadata_and_universe_contract(api):
     client, app, _, _ = api
     data = client.get("/v1/exchanges").json()["data"]
     assert [x["exchange"] for x in data] == ["SH", "SZ", "BJ"]
-    assert all(set(x) == {"exchange", "region", "count"} for x in data)
+    assert all(set(x) == {"exchange", "region", "count", "instrument_count"} for x in data)
     universes = client.get("/v1/universes").json()["data"]
     assert [u["id"] for u in universes] == ["CN_Equity_A", "CN_ETF", "CN_Index"]
     assert all("symbols" not in u for u in universes)
@@ -167,8 +167,8 @@ def test_financials_five_tables_dates_latest_percentage_points(api, table):
     assert records[0]["announce_date"] is None
     assert "symbol" not in records[0]
     if canonical == "metrics":
-        for field, expected in dict(roe=12.3, roa=.5, gross_margin=40., net_margin=.25,
-                                    debt_to_asset_ratio=60., revenue_yoy=-2.3, net_income_yoy=.01).items():
+        for field, expected in {"roe": 12.3, "roa": .5, "gross_margin": 40., "net_margin": .25,
+                                    "debt_to_asset_ratio": 60., "revenue_yoy": -2.3, "net_income_yoy": .01}.items():
             assert records[0][field] == expected
     legacy = client.post("/v1/financials", json={"table": canonical, "symbols": [STOCK]})
     assert legacy.status_code == 200
@@ -334,7 +334,7 @@ def test_index_daily_and_missing_symbol_from_partial_daily_cache(api):
 
 def test_beijing_utc_conversion_explicit_and_session_end_resampling():
     assert utc_ms("2026-12-28T09:31:00") == 1798421460000
-    assert utc_ms(datetime(2026, 12, 28, 1, 31, tzinfo=timezone.utc)) == 1798421460000
+    assert utc_ms(datetime(2026, 12, 28, 1, 31, tzinfo=UTC)) == 1798421460000
     assert utc_ms(datetime(2026, 12, 28, 9, 31, tzinfo=timezone(timedelta(hours=8)))) == 1798421460000
     rows = [{**bar(dt=DAY+t), "timestamp": utc_ms(DAY+t)} for t in
             ("T10:29:00", "T10:30:00", "T10:31:00", "T11:30:00", "T13:01:00", "T15:00:00")]
@@ -346,8 +346,8 @@ def test_beijing_utc_conversion_explicit_and_session_end_resampling():
 
 def test_full_precision_multiple_action_chain():
     raw = [{"timestamp": utc_ms("2026-01-01"), "open": 30., "high": 31., "low": 29., "close": 30., "volume": 1, "amount": None}]
-    events = [dict(trade_date="2026-06-01", ex_factor=1.11111111, prev_close=10., dividend=1., bonus=0., allot=0., allot_price=0.),
-              dict(trade_date="2026-09-01", ex_factor=1.03092784, prev_close=10., dividend=.3, bonus=0., allot=0., allot_price=0.)]
+    events = [{"trade_date": "2026-06-01", "ex_factor": 1.11111111, "prev_close": 10., "dividend": 1., "bonus": 0., "allot": 0., "allot_price": 0.},
+              {"trade_date": "2026-09-01", "ex_factor": 1.03092784, "prev_close": 10., "dividend": .3, "bonus": 0., "allot": 0., "allot_price": 0.}]
     qfq = adjusted(raw, events, "forward")
     assert qfq[0]["close"] == pytest.approx(30 * .9 * .97, abs=1e-13)
     assert raw[0]["close"] == 30.
@@ -380,7 +380,7 @@ def test_sina_scale_and_exact_shares_to_lots_conversion():
     seen = []
     def handler(req):
         seen.append(req.url.params["scale"])
-        return httpx.Response(200, json=[dict(day=DAY+" 09:35:00", open="1", high="2", low="1", close="2", volume="250", amount="500")])
+        return httpx.Response(200, json=[{"day": DAY+" 09:35:00", "open": "1", "high": "2", "low": "1", "close": "2", "volume": "250", "amount": "500"}])
     source = SinaClient()
     source._client.close()
     source._client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -420,8 +420,8 @@ def test_minute_adjustment_uses_same_factor_chain(api, adjust, expected):
 
 def test_kline_count_time_filters_and_zero_count(api):
     client, _, _, _ = api
-    params = dict(symbol=STOCK, period="1d", adjust="none", start_time=utc_ms(DAY),
-                  end_time=utc_ms("2026-12-29"), count=1)
+    params = {"symbol": STOCK, "period": "1d", "adjust": "none", "start_time": utc_ms(DAY),
+                  "end_time": utc_ms("2026-12-29"), "count": 1}
     data = client.get("/v1/klines", params=params).json()["data"]
     assert data["timestamp"] == [utc_ms("2026-12-29")]
     assert data["open"] == [14.]

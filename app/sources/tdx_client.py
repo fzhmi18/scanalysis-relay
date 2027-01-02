@@ -19,6 +19,13 @@ from .errors import ProviderRequestError
 from .symbols import normalize_symbol
 
 logger = logging.getLogger(__name__)
+MINUTE_CATEGORIES = {1: 7, 5: 0, 15: 1, 30: 2, 60: 3}
+
+
+def decode_minute_datetime(raw: bytes) -> datetime:
+    day, minutes = struct.unpack("<HH", raw)
+    return datetime(2004 + (day >> 11), (day & 2047) // 100,
+                    (day & 2047) % 100, minutes // 60, minutes % 60)
 
 DEFAULT_TDX_HOSTS: tuple[tuple[str, int], ...] = (
     ("180.153.18.170", 7709),
@@ -155,38 +162,18 @@ def _decode_tdx_varint(data: bytes, pos: int) -> tuple[int, int]:
 
 def _decode_tdx_float32(raw: int) -> float:
     """Decode TDX custom 4-byte float used in daily/quote volume & amount."""
-    logpoint = raw >> 24
-    hleax = (raw >> 16) & 0xFF
-    lheax = (raw >> 8) & 0xFF
-    lleax = raw & 0xFF
-    dw_ecx = logpoint * 2 - 0x7F
-    dw_edx = logpoint * 2 - 0x86
-    dw_esi = logpoint * 2 - 0x8E
-    dw_eax = logpoint * 2 - 0x96
-    tmp_eax = dw_ecx if dw_ecx >= 0 else -dw_ecx
-    dbl_xmm6 = (2.0 ** tmp_eax) if dw_ecx >= 0 else (1.0 / (2.0 ** tmp_eax))
-    if hleax > 0x80:
-        dbl_xmm6 *= (hleax - 0x80) / 64.0 + 2.0
-    elif hleax == 0x80:
-        dbl_xmm6 *= 2.0
-    else:
-        dbl_xmm6 *= (hleax / 128.0) + 1.0
-    # Simpler exact IEEE-like expansion:
     if raw == 0:
         return 0.0
-    dbl_xmm4 = 0.0
-    if hleax > 0x80:
-        tmp = dw_edx + 1
-        dbl_xmm0 = 2.0 ** tmp if tmp >= 0 else 1.0 / (2.0 ** (-tmp))
-        dbl_xmm4 = (hleax & 0x7F) * dbl_xmm0
-        dbl_xmm0_b = 2.0 ** dw_edx if dw_edx >= 0 else 1.0 / (2.0 ** (-dw_edx))
-        dbl_xmm4 += dbl_xmm0_b * 128.0
-    else:
-        dbl_xmm0 = 2.0 ** dw_edx if dw_edx >= 0 else 1.0 / (2.0 ** (-dw_edx))
-        dbl_xmm4 = hleax * dbl_xmm0
-    dbl_xmm1 = (2.0 ** dw_esi if dw_esi >= 0 else 1.0 / (2.0 ** (-dw_esi))) * lheax
-    dbl_xmm2 = (2.0 ** dw_eax if dw_eax >= 0 else 1.0 / (2.0 ** (-dw_eax))) * lleax
-    return dbl_xmm6 + dbl_xmm4 + dbl_xmm1 + dbl_xmm2
+    exponent = raw >> 24
+    high, middle, low = (raw >> 16) & 255, (raw >> 8) & 255, raw & 255
+    leading = 2.0 ** (exponent * 2 - 127)
+    mantissa = high * (2.0 ** (exponent * 2 - 134))
+    if high > 128:
+        mantissa = ((high & 127) * 2 + 128) * (2.0 ** (exponent * 2 - 134))
+    tail = (middle * (2.0 ** (exponent * 2 - 142))
+            + low * (2.0 ** (exponent * 2 - 150)))
+    return leading + mantissa + tail * (2 if high & 128 else 1)
+
 
 
 @dataclass(slots=True)
@@ -277,7 +264,7 @@ class TdxTcpSession:
             self.ensure_connected()
             try:
                 return self._send_and_recv(pkt)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.close()
                 self._host_idx = (self._host_idx + 1) % len(self._hosts)
                 if attempt == 1:
@@ -352,6 +339,51 @@ class TdxTcpSession:
                 )
             )
         return events
+
+    def get_minute_bars(self, symbol: str, *, asset_type: str = "stock",
+                        category: int = 7, start: int = 0, count: int = 800) -> list[dict]:
+        if category not in MINUTE_CATEGORIES.values():
+            raise ValueError("Unsupported minute category")
+        market, code, std = _symbol_to_tdx(symbol, asset_type)
+        if market not in (0, 1):
+            return []  # TDX security protocol has no BJ market.
+        pkt = struct.pack("<12sH6sHHHHIIH", bytes.fromhex("0c0f086000011c001c002d05"),
+                          market, code.encode("ascii"), category, 1, start, min(800, max(1, count)), 0, 0, 0)
+        body = self._request(pkt)
+        if body == b"\x20\x03":
+            raise ProviderRequestError("TDX minute protocol rejected (0x0320)", permanent=True)
+        if len(body) < 2:
+            raise ProviderRequestError("Truncated TDX minute header")
+        n = struct.unpack_from("<H", body)[0]
+        if n > min(800, max(1, count)):
+            raise ProviderRequestError("Invalid TDX minute count", permanent=True)
+        pos, previous = 2, 0
+        rows = []
+        try:
+            for _ in range(n):
+                dt = decode_minute_datetime(body[pos:pos + 4])
+                pos += 4
+                diffs = []
+                for _ in range(4):
+                    value, pos = _decode_tdx_varint(body, pos)
+                    diffs.append(value)
+                vol, amount = struct.unpack_from("<II", body, pos)
+                pos += 8
+                opening = previous + diffs[0]
+                previous = opening + diffs[1]
+                # 0x052d prices use 1/1000 for both stocks and ETFs.
+                prices = [opening / 1000, previous / 1000,
+                          (opening + diffs[2]) / 1000, (opening + diffs[3]) / 1000]
+                # Wire security-bar volume is shares; canonical relay volume is lots.
+                volume = _decode_tdx_float32(vol) / 100.0
+                yuan = _decode_tdx_float32(amount)
+                if not all(math.isfinite(v) and v >= 0 for v in [*prices, volume, yuan]):
+                    raise ValueError("Invalid TDX minute units")
+                rows.append({"symbol": std, "datetime": dt, "open": prices[0], "close": prices[1],
+                                 "high": prices[2], "low": prices[3], "volume": volume, "amount": yuan})
+        except (IndexError, struct.error, ValueError) as exc:
+            raise ProviderRequestError("Malformed TDX minute response") from exc
+        return rows
 
     def get_daily_bars(
         self,
@@ -494,6 +526,53 @@ class TdxClient:
 
     def close(self) -> None:
         self._http.close()
+
+    def fetch_instruments(self) -> list[dict]:
+        """Names from decoded security lists; SH/SZ only, never synthesize BJ."""
+        session = TdxTcpSession(self._hosts, min(self._timeout, 6.0))
+        rows = []
+        try:
+            for market, exchange in ((0, "SZ"), (1, "SH")):
+                for start in range(0, 30000, 1000):
+                    batch = session.get_security_list(market, start)
+                    for code, name in batch:
+                        stock = code.startswith(("60", "68")) if market == 1 else code.startswith(("00", "30"))
+                        etf = code.startswith(("51", "52", "56", "58")) if market == 1 else code.startswith("15")
+                        index = code.startswith("000") if market == 1 else code.startswith("399")
+                        if stock or etf or index:
+                            rows.append({"symbol": f"{code}.{exchange}", "name": name,
+                                             "instrument_type": "etf" if etf else "index" if index else "stock"})
+                    if len(batch) < 1000:
+                        break
+        finally:
+            session.close()
+        return rows
+
+    def fetch_minute_history(self, symbol: str, asset_type: str = "stock", *,
+                             scale: int = 1, start_time: datetime | None = None,
+                             max_pages: int = 10, page_size: int = 800) -> list[dict]:
+        if scale not in MINUTE_CATEGORIES:
+            raise ValueError("Unsupported minute scale")
+        if normalize_symbol(symbol, asset_type).endswith(".BJ"):
+            return []
+        session = TdxTcpSession(self._hosts, min(self._timeout, 6.0))
+        size = min(800, max(1, page_size))
+        merged = {}
+        try:
+            for page in range(min(max_pages, 65535 // size)):
+                batch = session.get_minute_bars(symbol, asset_type=asset_type,
+                    category=MINUTE_CATEGORIES[scale], start=page * size, count=size)
+                if not batch:
+                    break
+                previous_count = len(merged)
+                for row in batch:
+                    merged.setdefault(row["datetime"], row)
+                if (len(batch) < size or len(merged) == previous_count
+                        or (start_time and min(r["datetime"] for r in batch) <= start_time)):
+                    break
+        finally:
+            session.close()
+        return [merged[k] for k in sorted(merged)]
 
     def fetch_stock_list(self) -> list[str]:
         """Fetch full SH/SZ A-share stock list via TDX TCP security list."""

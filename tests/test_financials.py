@@ -1,7 +1,6 @@
 """Unit tests for POST /v1/financials, 5 tables, announce_date rules, deduplication, and NaN/Inf sanitization."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import httpx
@@ -183,7 +182,6 @@ def test_deduplicate_rejects_invalid_and_future_announce_dates():
 
 
 def test_refresh_all_tables_sanitizes_zeros_and_enriches_announce_date(tmp_path: Path):
-    from app.sources.tdx_client import TDX_GPCW_FIELD_MAP
 
     mfg = [0.0] * 310
     mfg[0] = 0.51

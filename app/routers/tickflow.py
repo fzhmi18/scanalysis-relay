@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from typing import Callable, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
@@ -20,7 +21,15 @@ from ..services.realtime_service import DEFAULT_INDEX_UNIVERSE
 from ..sources.errors import ProviderRequestError
 from ..sources.symbols import normalize_symbol
 from ..storage.atomic_parquet import CacheNotReadyError
-from .tickflow_contracts import adjusted, beijing, compact, from_ms, objects, resample, utc_ms
+from .tickflow_contracts import (
+    adjusted,
+    beijing,
+    compact,
+    from_ms,
+    objects,
+    resample,
+    utc_ms,
+)
 
 logger = logging.getLogger(__name__)
 UNIVERSES = {"CN_Equity_A": ("A股", "equity", "stock"),
@@ -53,7 +62,7 @@ class TickFlowRoute(APIRoute):
                                     status_code=503, headers={"Retry-After": str(exc.retry_after)})
             except ProviderRequestError:
                 return JSONResponse({"code": "UPSTREAM_ERROR", "message": "Market data source unavailable"}, status_code=502)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- sanitized API boundary logging
                 logger.error("TickFlow request failed (%s)", type(exc).__name__)
                 return JSONResponse({"code": "INTERNAL_ERROR", "message": "Internal service error"}, status_code=500)
         return isolated
@@ -62,6 +71,12 @@ class TickFlowRoute(APIRoute):
 class Selection(BaseModel):
     symbols: list[str] | None = Field(None, max_length=6000)
     universes: list[str] | None = Field(None, max_length=3)
+
+
+class InstrumentSelection(BaseModel):
+    symbols: list[str] | None = Field(None, max_length=6000)
+    exchange: Literal["SH", "SZ", "BJ"] | None = None
+    type: Literal["stock", "etf", "index"] | None = None
 
 
 class KlineOptions(BaseModel):
@@ -142,7 +157,7 @@ class TickFlowAdapter:
                 self.state.realtime_service.set_universe(kind, syms)
                 if kind != "index" and self.state.settings.collector_enabled:
                     self.state.collector.update_universe(syms)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- sanitized API boundary logging
                 logger.warning("Universe initialization failed (%s)", type(exc).__name__)
 
     def select(self, raw: list[str] | None, universes: list[str] | None) -> list[str]:
@@ -245,7 +260,18 @@ class TickFlowAdapter:
             rows = resample(self.intraday_rows(sym, options), period)
         else:
             scale = int(period[:-1])
-            history = self.state.minute_cache.get_scaled_history(sym, kind, self.state.sina_client.fetch_minute_history, scale)
+            service = self.state.minute_service
+            start, end = from_ms(options.start_time), from_ms(options.end_time)
+            if self.state.minute_archive.scan([sym], start, end).limit(1).collect(engine="streaming").height:
+                raw = service.query([sym], start, end, kind, scale)
+                rows = [{**r, "timestamp": utc_ms(r["datetime"])} for r in raw]
+                if adjust != "none" and kind != "index":
+                    rows = adjusted(rows, self.factors([sym])[sym], adjust)
+                return compact(rows, count=options.count, start_time=options.start_time, end_time=options.end_time)
+            prefer = start is not None and start.date() < date.today() - timedelta(days=5)
+            history_cache = service.deep_cache if prefer else self.state.minute_cache
+            history = history_cache.get_scaled_history(sym, kind,
+                lambda s, a, scale=1: service.history(s, a, scale=scale, prefer_tdx=prefer), scale)
             rows = [{**r, "timestamp": utc_ms(r["datetime"])} for r in history]
             # Overlay full current-day buckets, never add 1m bars to a 5m series.
             today = resample(self.intraday_rows(sym), period)
@@ -266,9 +292,31 @@ def create_router(require_auth: Callable) -> APIRouter:
     @router.get("/exchanges")
     async def exchanges(request: Request):
         def query():
-            syms = set(s for uid in UNIVERSES for s in adapter(request).universe(uid)["symbols"])
-            return {"data": [{"exchange": e, "region": "CN", "count": sum(s.endswith('.' + e) for s in syms)} for e in ("SH", "SZ", "BJ")]}
+            if request.app.state.parquet_store.is_ready("instruments"):
+                rows = request.app.state.instrument_service.query()
+                return {"data": [{"exchange": e, "region": "CN",
+                                  "count": sum(r["exchange"] == e for r in rows),
+                                  "instrument_count": sum(r["exchange"] == e for r in rows)} for e in ("SH", "SZ", "BJ")]}
+            syms = {s for uid in UNIVERSES for s in adapter(request).universe(uid)["symbols"]}
+            return {"data": [{"exchange": e, "region": "CN", "count": sum(s.endswith('.' + e) for s in syms),
+                              "instrument_count": sum(s.endswith('.' + e) for s in syms)} for e in ("SH", "SZ", "BJ")]}
         return await run_in_threadpool(query)
+
+    @router.post("/instruments")
+    async def instruments_post(request: Request, payload: InstrumentSelection):
+        rows = await run_in_threadpool(request.app.state.instrument_service.query,
+                                      payload.symbols, payload.exchange, payload.type)
+        return {"data": rows}
+
+    @router.get("/instruments")
+    async def instruments_get(request: Request, symbols: str | None = None,
+                              exchange: str | None = None, type: str | None = None):
+        return await instruments_post(request, InstrumentSelection(
+            symbols=split(symbols) if symbols is not None else None, exchange=exchange, type=type))
+
+    @router.get("/exchanges/{exchange}/instruments")
+    async def exchange_instruments(request: Request, exchange: str, type: str | None = None):
+        return await instruments_post(request, InstrumentSelection(exchange=exchange, type=type))
 
     @router.get("/universes")
     async def universes(request: Request):
@@ -320,8 +368,8 @@ def create_router(require_auth: Callable) -> APIRouter:
             if (start_date is None or row["period_end"] >= start_date.isoformat()) and (end_date is None or row["period_end"] <= end_date.isoformat()):
                 sym = row.pop("symbol")
                 data[sym].append(row)
-        for sym in data:
-            data[sym].sort(key=lambda r: (r["period_end"], r.get("announce_date") or ""))
+        for sym, symbol_rows in data.items():
+            symbol_rows.sort(key=lambda r: (r["period_end"], r.get("announce_date") or ""))
             if latest:
                 data[sym] = data[sym][-1:]
         # Financial percentages pass through: 12.3 is 12.3%, NOT 0.123.
@@ -339,7 +387,7 @@ def create_router(require_auth: Callable) -> APIRouter:
         return await quotes_post(request, Selection(symbols=split(symbols), universes=split(universes)))
 
     @router.get("/klines")
-    async def klines(request: Request, symbol: str, options: KlineOptions = Depends()):
+    async def klines(request: Request, symbol: str, options: KlineOptions = Depends()):  # noqa: B008 -- FastAPI dependency declaration
         sym = symbols_normalized([symbol])[0]
         return {"data": await run_in_threadpool(adapter(request).klines, sym, options)}
 
@@ -350,7 +398,7 @@ def create_router(require_auth: Callable) -> APIRouter:
         return await run_in_threadpool(query)
 
     @router.get("/klines/batch")
-    async def klines_batch_get(request: Request, symbols: str, options: KlineOptions = Depends()):
+    async def klines_batch_get(request: Request, symbols: str, options: KlineOptions = Depends()):  # noqa: B008 -- FastAPI dependency declaration
         return await klines_batch(request, BatchKlines(**options.model_dump(), symbols=split(symbols)))
 
     @router.get("/klines/intraday")

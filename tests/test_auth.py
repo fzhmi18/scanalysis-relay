@@ -44,13 +44,13 @@ class _DummySina:
 
 
 def _make_settings(**overrides: Any) -> Settings:
-    defaults = dict(
-        license_gate_base_url="http://license-gate.local:3000",
-        license_gate_user_id="user_123",
-        license_gate_scope="scanalysis",
-        auth_cache_ttl_seconds=30.0,
-        collector_enabled=False,
-    )
+    defaults = {
+        "license_gate_base_url": "http://license-gate.local:3000",
+        "license_gate_user_id": "user_123",
+        "license_gate_scope": "scanalysis",
+        "auth_cache_ttl_seconds": 30.0,
+        "collector_enabled": False,
+    }
     defaults.update(overrides)
     return Settings(**defaults)
 
@@ -114,14 +114,13 @@ def test_license_gate_all_7_status_mappings(
         tencent_client=_DummyTencent(),  # type: ignore[arg-type]
         sina_client=_DummySina(),  # type: ignore[arg-type]
     )
-    with caplog.at_level(logging.DEBUG):
-        with TestClient(app) as client:
-            resp = client.get(
-                "/v1/auth/verify",
-                headers={"Authorization": f"Bearer {secret_key}"},
-            )
-            assert resp.status_code == expected_status
-            assert secret_key not in resp.text
+    with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+        resp = client.get(
+            "/v1/auth/verify",
+            headers={"Authorization": f"Bearer {secret_key}"},
+        )
+        assert resp.status_code == expected_status
+        assert secret_key not in resp.text
 
     assert len(seen_urls) == 1
     assert f"/license/user_123/{secret_key}/verify" in seen_urls[0]
@@ -200,16 +199,15 @@ def test_network_error_is_not_cached_and_fails_closed_503(caplog: pytest.LogCapt
         sina_client=_DummySina(),  # type: ignore[arg-type]
     )
     headers = {"Authorization": f"Bearer {secret_key}"}
-    with caplog.at_level(logging.DEBUG):
-        with TestClient(app) as client:
-            r1 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
-            assert r1.status_code == 503
-            assert secret_key not in r1.text
+    with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+        r1 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
+        assert r1.status_code == 503
+        assert secret_key not in r1.text
 
-            # Second call should NOT hit cache and should succeed once LicenseGate recovers
-            r2 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
-            assert r2.status_code == 200
-            assert calls == 2
+        # Second call should NOT hit cache and should succeed once LicenseGate recovers
+        r2 = client.post("/v1/depth5", headers=headers, json={"symbols": ["600519.SH"]})
+        assert r2.status_code == 200
+        assert calls == 2
 
     for record in caplog.records:
         assert secret_key not in record.getMessage()
@@ -246,6 +244,7 @@ def test_cf_connecting_ip_passthrough_and_trusted_proxy_parsing():
     # TestClient peer is "testclient" (not in trusted_proxy_ips), so allow 127.0.0.1 / test via scope or trusted CIDR.
     # Here we test extract_client_ip directly and via TestClient with TRUSTED_PROXY_IPS configured.
     from starlette.requests import Request
+
     from app.auth import extract_client_ip
     from app.config import parse_trusted_proxy_networks
 
@@ -441,27 +440,26 @@ def test_verify_exposes_expires_at_explicitly(
         tencent_client=_DummyTencent(),  # type: ignore[arg-type]
         sina_client=_DummySina(),  # type: ignore[arg-type]
     )
-    with caplog.at_level(logging.DEBUG):
-        with TestClient(app) as client:
-            resp = client.get(
-                "/v1/auth/verify",
-                headers={"Authorization": f"Bearer {secret_key}"},
-            )
-            assert resp.status_code == 200
-            body = resp.json()
-            assert "expires_at" in body
-            assert isinstance(body.get("capabilities"), list)
-            assert "adj_factor" in body["capabilities"]
-            assert "financial" in body["capabilities"]
-            assert {k: v for k, v in body.items() if k != "capabilities"} == {
-                "valid": True,
-                "result": "VALID",
-                "message": "API Key 校验通过",
-                "expires_at": expected_expires_at,
-            }
-            if expected_expires_at is None:
-                assert '"expires_at":null' in resp.text.replace(" ", "")
-            assert secret_key not in resp.text
+    with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+        resp = client.get(
+            "/v1/auth/verify",
+            headers={"Authorization": f"Bearer {secret_key}"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "expires_at" in body
+        assert isinstance(body.get("capabilities"), list)
+        assert "adj_factor" in body["capabilities"]
+        assert "financial" in body["capabilities"]
+        assert {k: v for k, v in body.items() if k != "capabilities"} == {
+            "valid": True,
+            "result": "VALID",
+            "message": "API Key 校验通过",
+            "expires_at": expected_expires_at,
+        }
+        if expected_expires_at is None:
+            assert '"expires_at":null' in resp.text.replace(" ", "")
+        assert secret_key not in resp.text
 
     for record in caplog.records:
         assert secret_key not in record.getMessage()

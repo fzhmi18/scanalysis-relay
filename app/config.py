@@ -90,6 +90,10 @@ class Settings:
     data_cache_dir: str = "./data/cache"
     scheduler_enabled: bool = True
     scheduler_collect_daily: bool = False
+    minute_archive_enabled: bool = True
+    minute_archive_hour: int = 15
+    minute_archive_minute: int = 30
+    minute_archive_workers: int = 5
     realtime_poll_enabled: bool = True
     realtime_poll_interval_seconds: float = 4.0
     upstream_timeout_seconds: float = 10.0
@@ -130,6 +134,10 @@ def load_settings() -> Settings:
         data_cache_dir=os.getenv("DATA_CACHE_DIR", "./data/cache").strip() or "./data/cache",
         scheduler_enabled=_parse_bool(os.getenv("SCHEDULER_ENABLED"), True),
         scheduler_collect_daily=_parse_bool(os.getenv("SCHEDULER_COLLECT_DAILY"), False),
+        minute_archive_enabled=_parse_bool(os.getenv("MINUTE_ARCHIVE_ENABLED"), True),
+        minute_archive_hour=min(23, _parse_int(os.getenv("MINUTE_ARCHIVE_HOUR"), 15)),
+        minute_archive_minute=min(59, _parse_int(os.getenv("MINUTE_ARCHIVE_MINUTE"), 30)),
+        minute_archive_workers=min(6, max(4, _parse_int(os.getenv("MINUTE_ARCHIVE_WORKERS"), 5))),
         realtime_poll_enabled=_parse_bool(os.getenv("REALTIME_POLL_ENABLED"), True),
         realtime_poll_interval_seconds=_parse_float(
             os.getenv("REALTIME_POLL_INTERVAL_SECONDS"), 4.0, minimum=1.0

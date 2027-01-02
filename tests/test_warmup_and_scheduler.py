@@ -1,7 +1,6 @@
 """Unit tests for UniverseResolver, AfterHoursScheduler cold-start warmup, AdjFactorService concurrency, and warmup_cache CLI."""
 from __future__ import annotations
 
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,8 +10,8 @@ import polars as pl
 import pytest
 
 from app.config import Settings
-from app.schemas import FINANCIAL_COLUMNS_BY_TABLE
 from app.scheduler import AfterHoursScheduler
+from app.schemas import FINANCIAL_COLUMNS_BY_TABLE
 from app.services.adj_factor_service import AdjFactorService
 from app.sources.circuit_breaker import SourceCircuitBreaker
 from app.storage.atomic_parquet import AtomicParquetStore, PublishResult
@@ -399,6 +398,7 @@ def test_adj_factor_etf_skips_daily_fetch_for_no_event_and_isolates_single_error
 
 def test_eastmoney_clist_page2_failure_raises_and_triggers_tdx_fallback(tmp_path: Path):
     import httpx
+
     from app.sources.eastmoney_client import EastmoneyClient
     from app.sources.errors import ProviderRequestError
 

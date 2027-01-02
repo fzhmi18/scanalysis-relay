@@ -1,13 +1,13 @@
 """Read-only plugin release store for controlled plugin update distribution."""
 from __future__ import annotations
 
-from collections import OrderedDict
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import threading
+from collections import OrderedDict
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)

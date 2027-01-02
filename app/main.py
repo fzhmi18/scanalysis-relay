@@ -1,10 +1,10 @@
 """FastAPI application entrypoint for scanalysis-relay."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import hashlib
 import logging
 import threading
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -39,9 +39,9 @@ from .releases import (
 )
 from .scheduler import AfterHoursScheduler
 from .schemas import (
+    CAPABILITIES,
     AdjFactorRequest,
     AuthVerifyResponse,
-    CAPABILITIES,
     ColumnarMinuteResponse,
     ColumnarResponse,
     DailyRequest,
@@ -55,6 +55,8 @@ from .schemas import (
 from .services.adj_factor_service import AdjFactorService
 from .services.daily_service import DailyService
 from .services.financial_service import FinancialService
+from .services.instrument_service import InstrumentService
+from .services.minute_service import MinuteService
 from .services.realtime_service import RealtimeService
 from .sources.aggregator import SnapshotToMinuteAggregator
 from .sources.circuit_breaker import SourceCircuitBreaker
@@ -64,6 +66,7 @@ from .sources.eastmoney_client import EastmoneyClient
 from .sources.errors import ProviderRequestError
 from .sources.tdx_client import TdxClient
 from .storage.atomic_parquet import AtomicParquetStore, CacheNotReadyError
+from .storage.minute_archive import MinuteArchiveStore
 from .universe import UniverseResolver
 
 logger = logging.getLogger(__name__)
@@ -162,12 +165,14 @@ def create_app(
     daily_service = DailyService(store, tc, tdxc, emc, breaker)
     realtime_service = RealtimeService(cfg, tc, sc, breaker)
     universe_resolver = UniverseResolver(cfg, store, emc, tdxc)
+    instrument_service = InstrumentService(store, emc, tdxc)
     scheduler = AfterHoursScheduler(
         cfg,
         adj_service,
         financial_service,
         daily_service,
         universe_resolver=universe_resolver,
+        instrument_service=instrument_service,
     )
 
     depth5_cache = Depth5Cache(ttl_seconds=cfg.depth5_cache_ttl_seconds)
@@ -176,6 +181,11 @@ def create_app(
         today_ttl_seconds=cfg.minute_today_cache_ttl_seconds,
     )
     collector = FullMinuteCollector(cfg, tencent_client=tc, aggregator=agg)
+    archive = MinuteArchiveStore(store.base_dir / "minute_1m")
+    minute_service = MinuteService(archive, minute_cache, collector, tdxc, sc, tc, breaker,
+        deep_cache=MinuteCache(history_ttl_seconds=cfg.minute_history_cache_ttl_seconds,
+                               today_ttl_seconds=cfg.minute_today_cache_ttl_seconds))
+    scheduler.minute_service = minute_service
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -219,6 +229,9 @@ def create_app(
     app.state.release_store = release_store
     app.state.depth5_cache = depth5_cache
     app.state.minute_cache = minute_cache
+    app.state.minute_archive = archive
+    app.state.minute_service = minute_service
+    app.state.instrument_service = instrument_service
     app.state.collector = collector
     app.state.aggregator = agg
     app.state.parquet_store = store
@@ -318,7 +331,7 @@ def create_app(
     @app.post("/v1/adj-factors", response_model=ColumnarResponse)
     async def post_adj_factors(
         payload: AdjFactorRequest,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict[str, Any]:
         return await run_in_threadpool(
             adj_service.query,
@@ -331,7 +344,7 @@ def create_app(
     @app.post("/v1/financials", response_model=ColumnarResponse)
     async def post_financials(
         payload: FinancialRequest,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict[str, Any]:
         return await run_in_threadpool(
             financial_service.query,
@@ -345,7 +358,7 @@ def create_app(
         request: Request,
         asset_type: str = Query("stock", pattern="^(stock|index|etf)$"),
         symbols: str | None = Query(None),
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> Response:
         norm_symbols: list[str] | None = None
         if symbols is not None:
@@ -361,7 +374,7 @@ def create_app(
     @app.post("/v1/daily", response_model=ColumnarResponse)
     async def post_daily(
         payload: DailyRequest,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict[str, Any]:
         return await run_in_threadpool(
             daily_service.query,
@@ -374,7 +387,7 @@ def create_app(
     @app.post("/v1/depth5")
     async def post_depth5(
         payload: Depth5Request,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict[str, dict]:
         return await run_in_threadpool(
             depth5_cache.get_or_fetch,
@@ -385,23 +398,21 @@ def create_app(
     @app.post("/v1/minute", response_model=ColumnarMinuteResponse)
     async def post_minute(
         payload: MinuteRequest,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict:
         rows = await run_in_threadpool(
-            minute_cache.get_minute_bars,
+            minute_service.query,
             payload.symbols,
             payload.start_time,
             payload.end_time,
             payload.asset_type,
-            sc.fetch_minute_history,
-            tc.fetch_intraday_minute,
         )
         return rows_to_columnar(rows)
 
     @app.post("/v1/full-minute/batch", response_model=ColumnarMinuteResponse)
     async def post_full_minute_batch(
         payload: FullMinuteBatchRequest,
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict:
         norm_symbols = collector.update_universe(payload.symbols)
         if not norm_symbols:
@@ -439,7 +450,7 @@ def create_app(
         request: Request,
         count: int = Query(3, ge=1, le=240),
         symbols: str | None = Query(None),
-        _auth: AuthDecision = Depends(require_auth),
+        _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> Response:
         norm_symbols: list[str] | None = None
         if symbols:
@@ -466,7 +477,7 @@ def create_app(
     async def get_plugin_latest(
         name: str,
         request: Request,
-        _auth: AuthDecision = Depends(require_update_auth),
+        _auth: AuthDecision = Depends(require_update_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> Response:
         try:
             manifest, etag = await run_in_threadpool(release_store.get_latest, name)
@@ -487,7 +498,7 @@ def create_app(
         name: str,
         version: str,
         request: Request,
-        _auth: AuthDecision = Depends(require_update_auth),
+        _auth: AuthDecision = Depends(require_update_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> Response:
         try:
             pkg_path, _size, etag = await run_in_threadpool(release_store.get_package, name, version)

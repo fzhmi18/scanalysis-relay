@@ -53,7 +53,7 @@ def infer_exchange(code: str, asset_type: str = "stock") -> str:
 def normalize_symbol(symbol: str, asset_type: str = "stock") -> str:
     """Normalize a symbol into standard `XXXXXX.SH|SZ|BJ` format."""
     if not isinstance(symbol, str):
-        raise ValueError(f"Symbol must be str, got {type(symbol).__name__}")
+        raise ValueError(f"Symbol must be str, got {type(symbol).__name__}")  # noqa: TRY004 -- preserve public ValueError contract
     raw = symbol.strip()
     if not raw:
         raise ValueError("Empty symbol")
@@ -89,7 +89,7 @@ def to_sina_code(symbol: str, asset_type: str = "stock") -> str:
 def from_vendor_code(vendor_code: str) -> str:
     """Convert `sh600519` / `sz000001` / `bj830799` back to `600519.SH` / `000001.SZ` / `830799.BJ`."""
     if not isinstance(vendor_code, str):
-        raise ValueError(f"Vendor code must be str, got {type(vendor_code).__name__}")
+        raise ValueError(f"Vendor code must be str, got {type(vendor_code).__name__}")  # noqa: TRY004 -- preserve public ValueError contract
     raw = vendor_code.strip()
     m = _PREFIX_RE.match(raw)
     if not m:

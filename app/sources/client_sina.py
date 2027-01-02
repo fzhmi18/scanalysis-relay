@@ -52,9 +52,7 @@ def _is_retryable_sina_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code if exc.response is not None else 0
         return 500 <= status < 600
-    if isinstance(exc, httpx.TransportError):
-        return True
-    return False
+    return bool(isinstance(exc, httpx.TransportError))
 
 
 class SinaClient:

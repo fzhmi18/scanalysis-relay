@@ -10,4 +10,6 @@ dist/
 build/
 data/
 releases/
+.tmp-dev-tools/
+.tmp-benchmark/
 

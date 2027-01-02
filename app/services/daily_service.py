@@ -13,9 +13,14 @@ from ..schemas import DAILY_COLUMNS
 from ..sources.circuit_breaker import SourceCircuitBreaker
 from ..sources.client_tencent import TencentClient
 from ..sources.eastmoney_client import EastmoneyClient
-from ..sources.tdx_client import TdxClient
-from ..storage.atomic_parquet import AtomicParquetStore, CacheNotReadyError, PublishResult, df_to_json_rows
 from ..sources.errors import ProviderRequestError
+from ..sources.tdx_client import TdxClient
+from ..storage.atomic_parquet import (
+    AtomicParquetStore,
+    CacheNotReadyError,
+    PublishResult,
+    df_to_json_rows,
+)
 from .on_demand import OnDemandCache
 
 logger = logging.getLogger(__name__)
@@ -88,7 +93,7 @@ class DailyService:
                     self._breaker.record_success(task, name)
                     return rows
                 self._breaker.record_failure(task, name, "Empty daily response")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- independent provider fallback
                 self._breaker.record_failure(task, name, type(exc).__name__)
                 logger.warning("Daily source unavailable (%s)", name)
         raise ProviderRequestError("Daily sources unavailable")

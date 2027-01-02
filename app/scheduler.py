@@ -4,8 +4,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime, time as dt_time, timedelta, timezone
-from typing import Callable
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from datetime import time as dt_time
 
 from .config import Settings
 from .schemas import FINANCIAL_COLUMNS_BY_TABLE
@@ -33,8 +34,14 @@ class AfterHoursScheduler:
         now_fn: Callable[[], datetime] | None = None,
         retry_interval_seconds: float = 900.0,
         poll_interval_seconds: float = 60.0,
+        instrument_service=None,
+        minute_service=None,
     ) -> None:
         self._settings = settings
+        self.instrument_service = instrument_service
+        self.minute_service = minute_service
+        self._last_archive_date = None
+        self._archive_thread: threading.Thread | None = None
         self._adj = adj_service
         self._fin = financial_service
         self._daily = daily_service
@@ -52,16 +59,15 @@ class AfterHoursScheduler:
 
     def has_missing_core_cache(self) -> bool:
         """Return True if any core pre-collected dataset is not yet ready."""
+        if self.instrument_service is not None and not self.instrument_service.is_ready():
+            return True
         if not self._is_financial_ready():
             return True
         if not self._adj.is_ready("etf"):
             return True
         if not self._adj.is_ready("stock"):
             return True
-        if self._settings.scheduler_collect_daily:
-            if not self._daily.is_ready("stock") or not self._daily.is_ready("etf"):
-                return True
-        return False
+        return bool(self._settings.scheduler_collect_daily and (not self._daily.is_ready("stock") or not self._daily.is_ready("etf")))
 
     def _resolve_stock_universe(self, stock_universe: list[str] | None) -> list[str]:
         if stock_universe is not None:
@@ -102,6 +108,13 @@ class AfterHoursScheduler:
         4. daily (optional, controlled by `collect_daily` or `settings.scheduler_collect_daily`)
         """
         statuses: dict[str, str] = {}
+        if self.instrument_service is not None and not (skip_ready and self.instrument_service.is_ready()):
+            try:
+                self.instrument_service.refresh()
+                statuses["instruments"] = "ok"
+            except Exception:
+                logger.exception("Instrument refresh failed")
+                statuses["instruments"] = "failed"
         do_daily = (
             self._settings.scheduler_collect_daily
             if collect_daily is None
@@ -237,6 +250,46 @@ class AfterHoursScheduler:
             self._stop_event.wait(timeout=self._poll_interval_seconds)
         logger.info("AfterHoursScheduler stopped")
 
+    def _run_archive_loop(self):
+        # Financial cold-start warmup can take hours; it must never delay 15:30.
+        while not self._stop_event.is_set():
+            now_bj = self._now_fn()
+            if (self.minute_service is not None and now_bj.weekday() < 5
+                    and self._last_archive_date != now_bj.date()
+                    and now_bj.time() >= dt_time(self._settings.minute_archive_hour, self._settings.minute_archive_minute)):
+                try:
+                    self.run_minute_archive(now_bj.date())
+                    self._last_archive_date = now_bj.date()
+                except Exception:
+                    logger.exception("Minute archive task failed; retrying next poll")
+            self._stop_event.wait(timeout=self._poll_interval_seconds)
+
+    def run_minute_archive(self, day):
+        # Refresh dimension before resolving the whole market, independently of
+        # the slower financial warmup at 16:05.
+        try:
+            if self.instrument_service is not None:
+                self.instrument_service.refresh()
+        except Exception:
+            logger.exception("Archive instrument refresh failed")
+        symbols = []
+        if self.instrument_service is not None:
+            try:
+                symbols = [r["symbol"] for r in self.instrument_service.query()
+                           if r["instrument_type"] in ("stock", "etf")]
+            except Exception:
+                logger.exception("Archive dimension unavailable; using universe resolver")
+        if not symbols:
+            symbols = self._resolve_stock_universe(None) + self._resolve_etf_universe(None)
+        symbols = list(dict.fromkeys(symbols))
+        if not symbols:
+            raise ValueError("Empty archive universe")
+        result = self.minute_service.archive_day(symbols, day, self._settings.minute_archive_workers)
+        logger.info("Minute archive result: %s", result)
+        if not result["rows"]:
+            raise ValueError("No minute data archived; retry required")
+        return result
+
     def start(self) -> None:
         if not self._settings.scheduler_enabled:
             return
@@ -249,9 +302,16 @@ class AfterHoursScheduler:
             daemon=True,
         )
         self._thread.start()
+        if self._settings.minute_archive_enabled and self.minute_service is not None:
+            self._archive_thread = threading.Thread(target=self._run_archive_loop,
+                name="scanalysis-minute-archive", daemon=True)
+            self._archive_thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._thread = None
+        if self._archive_thread is not None and self._archive_thread.is_alive():
+            self._archive_thread.join(timeout=timeout)
+        self._archive_thread = None

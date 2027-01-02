@@ -1,12 +1,12 @@
 """Adjustment factor service with half-up ref_price, limit-check gate, and atomic Parquet cache."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import httpx
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 def round_half_up(value: float, decimals: int = 2) -> float:
     """Exchange-standard half-up rounding."""
-    quant = Decimal("10") ** (-decimals)
+    quant = Decimal(10) ** (-decimals)
     return float(Decimal(str(value)).quantize(quant, rounding=ROUND_HALF_UP))
 
 
@@ -120,16 +120,12 @@ def _dataset_name(asset_type: str) -> str:
 
 def _is_permanent_source_error(exc: Exception) -> bool:
     """Return True if `exc` indicates a permanent/protocol rejection (e.g. HTTP 501)."""
-    if isinstance(exc, ProviderRequestError):
-        if exc.permanent or exc.status_code == 501:
-            return True
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-        if exc.response.status_code == 501:
-            return True
-    msg = str(exc).lower()
-    if "501" in msg and ("not implemented" in msg or "http 501" in msg or "status 501" in msg or "'501" in msg):
+    if (isinstance(exc, ProviderRequestError)) and (exc.permanent or exc.status_code == 501):
         return True
-    return False
+    if (isinstance(exc, httpx.HTTPStatusError) and exc.response is not None) and (exc.response.status_code == 501):
+        return True
+    msg = str(exc).lower()
+    return bool("501" in msg and ("not implemented" in msg or "http 501" in msg or "status 501" in msg or "'501" in msg))
 
 
 def _event_action_matches(raw_ev: dict[str, Any], persisted: dict[str, Any]) -> bool:
@@ -210,10 +206,9 @@ class _RunBarFetchContext:
             if st is None:
                 return
             st["failures"] += 1
-            if _is_permanent_source_error(exc):
-                if not st["tripped_permanent"]:
-                    st["tripped_permanent"] = True
-                    log_permanent = True
+            if (_is_permanent_source_error(exc)) and (not st["tripped_permanent"]):
+                st["tripped_permanent"] = True
+                log_permanent = True
             else:
                 st["consec_failures"] += 1
                 if st["consec_failures"] >= self._failure_threshold:
@@ -631,7 +626,7 @@ class AdjFactorService:
                     if bars:
                         return bars
                     return []
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     last_exc = exc
                     if _is_permanent_source_error(exc):
                         raise

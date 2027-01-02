@@ -48,16 +48,16 @@ class _DummySina:
 
 
 def _make_settings(**overrides: Any) -> Settings:
-    defaults = dict(
-        license_gate_base_url="http://license-gate.local:3000",
-        license_gate_user_id="user_123",
-        license_gate_scope="scanalysis",
-        auth_cache_ttl_seconds=30.0,
-        collector_enabled=False,
-        per_key_rpm=300,
-        plugin_releases_dir="",
-        plugin_update_rpm=30,
-    )
+    defaults = {
+        "license_gate_base_url": "http://license-gate.local:3000",
+        "license_gate_user_id": "user_123",
+        "license_gate_scope": "scanalysis",
+        "auth_cache_ttl_seconds": 30.0,
+        "collector_enabled": False,
+        "per_key_rpm": 300,
+        "plugin_releases_dir": "",
+        "plugin_update_rpm": 30,
+    }
     defaults.update(overrides)
     return Settings(**defaults)
 
@@ -282,7 +282,7 @@ def test_package_download_skips_gzip_and_supports_etag(tmp_path: Path):
         resp = client.get("/v1/plugins/scanalysis/packages/2.1.0.zip", headers=headers)
         assert resp.status_code == 200
         assert resp.headers.get("content-type") == "application/zip"
-        assert "content-encoding" not in {k.lower() for k in resp.headers.keys()}
+        assert "content-encoding" not in {k.lower() for k in resp.headers}
         assert resp.headers.get("content-length") == str(len(raw_zip))
         assert resp.content == raw_zip
         assert resp.headers.get("cache-control") == "private, max-age=31536000, immutable"
@@ -337,38 +337,37 @@ def test_invalid_inputs_traversal_corrupt_manifest_and_missing_zip(
     headers = {"Authorization": f"Bearer {secret_key}"}
     host_marker = str(tmp_path)
 
-    with caplog.at_level(logging.DEBUG):
-        with TestClient(app) as client:
-            # Invalid name -> 400
-            for bad_name in ("BadName", "1abc", "a-b", "a..b"):
-                r = client.get(f"/v1/plugins/{bad_name}/latest", headers=headers)
-                assert r.status_code == 400
-                assert host_marker not in r.text
+    with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+        # Invalid name -> 400
+        for bad_name in ("BadName", "1abc", "a-b", "a..b"):
+            r = client.get(f"/v1/plugins/{bad_name}/latest", headers=headers)
+            assert r.status_code == 400
+            assert host_marker not in r.text
 
-            # Invalid version -> 400
-            for bad_ver in ("v2.1.0", "2.1", "2.1.0_bad"):
-                r = client.get(f"/v1/plugins/scanalysis/packages/{bad_ver}.zip", headers=headers)
-                assert r.status_code == 400
-                assert host_marker not in r.text
+        # Invalid version -> 400
+        for bad_ver in ("v2.1.0", "2.1", "2.1.0_bad"):
+            r = client.get(f"/v1/plugins/scanalysis/packages/{bad_ver}.zip", headers=headers)
+            assert r.status_code == 400
+            assert host_marker not in r.text
 
-            # Path traversal attempts -> 400 or 404 (never 200, never leaks host path)
-            for traversal in ("../etc", "..%2f..%2fetc"):
-                r = client.get(f"/v1/plugins/{traversal}/latest", headers=headers)
-                assert r.status_code in (400, 404)
-                assert host_marker not in r.text
+        # Path traversal attempts -> 400 or 404 (never 200, never leaks host path)
+        for traversal in ("../etc", "..%2f..%2fetc"):
+            r = client.get(f"/v1/plugins/{traversal}/latest", headers=headers)
+            assert r.status_code in (400, 404)
+            assert host_marker not in r.text
 
-            # Corrupt latest.json -> 503
-            (tmp_path / "scanalysis" / "latest.json").write_text("{not-json", encoding="utf-8")
-            r_corrupt = client.get("/v1/plugins/scanalysis/latest", headers=headers)
-            assert r_corrupt.status_code == 503
-            assert host_marker not in r_corrupt.text
+        # Corrupt latest.json -> 503
+        (tmp_path / "scanalysis" / "latest.json").write_text("{not-json", encoding="utf-8")
+        r_corrupt = client.get("/v1/plugins/scanalysis/latest", headers=headers)
+        assert r_corrupt.status_code == 503
+        assert host_marker not in r_corrupt.text
 
-            # Valid JSON but referenced ZIP missing -> 503
-            _write_release(tmp_path, "scanalysis", "2.1.0")
-            (tmp_path / "scanalysis" / "packages" / "2.1.0.zip").unlink()
-            r_missing_zip = client.get("/v1/plugins/scanalysis/latest", headers=headers)
-            assert r_missing_zip.status_code == 503
-            assert host_marker not in r_missing_zip.text
+        # Valid JSON but referenced ZIP missing -> 503
+        _write_release(tmp_path, "scanalysis", "2.1.0")
+        (tmp_path / "scanalysis" / "packages" / "2.1.0.zip").unlink()
+        r_missing_zip = client.get("/v1/plugins/scanalysis/latest", headers=headers)
+        assert r_missing_zip.status_code == 503
+        assert host_marker not in r_missing_zip.text
 
     for record in caplog.records:
         msg = record.getMessage()

@@ -204,6 +204,7 @@ def test_circuit_breaker_failover():
 
 def test_tdx_get_xdxr_info_packet_and_decode(monkeypatch):
     import struct
+
     from app.sources.tdx_client import TdxTcpSession
 
     sent_packets: list[bytes] = []
@@ -246,6 +247,7 @@ def test_tdx_get_xdxr_info_packet_and_decode(monkeypatch):
 
 def test_eastmoney_fetch_stock_dividends_filter_and_yearly_pagination(monkeypatch):
     from datetime import date as _date
+
     from app.sources.eastmoney_client import EastmoneyClient
 
     captured_calls: list[dict[str, Any]] = []
@@ -323,6 +325,7 @@ def test_tdx_and_eastmoney_ex_factor_parity():
 
 def test_adj_service_uses_local_daily_cache_and_tdx_first_priority(tmp_path: Path):
     import polars as pl
+
     from app.services.adj_factor_service import AdjFactorService
     from app.storage.atomic_parquet import AtomicParquetStore
 
@@ -543,6 +546,7 @@ def test_adj_service_tdx_first_and_configurable_failover_chain(tmp_path: Path):
 
 def test_tencent_501_aborts_remaining_chunks_and_trips_run_circuit_breaker(tmp_path: Path):
     import pytest
+
     from app.services.adj_factor_service import AdjFactorService
     from app.sources.client_tencent import TencentClient
     from app.sources.errors import ProviderRequestError
@@ -637,6 +641,7 @@ def test_adj_service_anti_regression_guard_rejects_drop_and_force_overrides(
     tmp_path: Path, caplog: logging.LogCaptureFixture
 ):
     import pytest
+
     from app.services.adj_factor_service import AdjFactorService
     from app.storage.atomic_parquet import AtomicParquetStore, QualityGateError
 
@@ -668,18 +673,16 @@ def test_adj_service_anti_regression_guard_rejects_drop_and_force_overrides(
 
     # 1. Symbol count drops >50% (3 < 5) -> rejected with ERROR, cache preserved
     small_sym_events = [e for e in seed_events if e["symbol"] in ("510300.SH", "510301.SH", "510302.SH")]
-    with caplog.at_level(logging.ERROR):
-        with pytest.raises(QualityGateError):
-            svc.publish_events(small_sym_events, asset_type="etf", source="partial_crawl", force=False)
+    with caplog.at_level(logging.ERROR), pytest.raises(QualityGateError):
+        svc.publish_events(small_sym_events, asset_type="etf", source="partial_crawl", force=False)
     assert any("标的数骤降" in rec.message for rec in caplog.records if rec.levelno == logging.ERROR)
     assert store.load_df("adj_factors_etf").height == 40
 
     # 2. Symbol count stays 10, but row count drops >50% (10 < 20) -> rejected with ERROR
     caplog.clear()
     small_row_events = [e for e in seed_events if e["trade_date"] == "2024-06-15"]
-    with caplog.at_level(logging.ERROR):
-        with pytest.raises(QualityGateError):
-            svc.publish_events(small_row_events, asset_type="etf", source="partial_rows", force=False)
+    with caplog.at_level(logging.ERROR), pytest.raises(QualityGateError):
+        svc.publish_events(small_row_events, asset_type="etf", source="partial_rows", force=False)
     assert any("有效行数骤降" in rec.message for rec in caplog.records if rec.levelno == logging.ERROR)
     assert store.load_df("adj_factors_etf").height == 40
 

@@ -36,9 +36,7 @@ class SourceCircuitBreaker:
             st = self._states.get((task, source))
             if st is None:
                 return False
-            if st.open_until > now:
-                return True
-            return False
+            return st.open_until > now
 
     def record_success(self, task: str, source: str) -> None:
         with self._lock:
@@ -130,7 +128,7 @@ def run_with_failover(
             raise ValueError("backup returned empty or invalid payload")
         breaker.record_success(task, backup_name)
         return backup_name, backup_res
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         breaker.record_failure(task, backup_name, f"{type(exc).__name__}: {exc}")
         raise ProviderRequestError(
             f"All sources failed for task={task} (primary={primary_name}, backup={backup_name}): {exc}"
