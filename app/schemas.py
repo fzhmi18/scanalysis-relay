@@ -231,6 +231,7 @@ class DailyRequest(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
     asset_type: Literal["stock", "etf", "index"] = "stock"
+    on_demand: bool = False
 
 
 class HealthResponse(BaseModel):

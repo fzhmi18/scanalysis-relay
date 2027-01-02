@@ -358,12 +358,19 @@ def create_app(
         request: Request,
         asset_type: str = Query("stock", pattern="^(stock|index|etf)$"),
         symbols: str | None = Query(None),
+        on_demand: bool = Query(False),
         _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> Response:
         norm_symbols: list[str] | None = None
         if symbols is not None:
             raw_list = [tok.strip() for tok in symbols.split(",") if tok.strip()]
             norm_symbols = normalize_unique_symbols(raw_list, asset_type=asset_type)
+
+        if on_demand and norm_symbols and len(norm_symbols) <= _SMALL_BATCH_BACKFILL_LIMIT:
+            payload = await run_in_threadpool(
+                realtime_service.query_on_demand, asset_type=asset_type, symbols=norm_symbols,
+            )
+            return JSONResponse(content=payload)
 
         payload = realtime_service.query(asset_type=asset_type, symbols=norm_symbols)
         etag = realtime_service.compute_etag(asset_type, norm_symbols)
@@ -376,8 +383,11 @@ def create_app(
         payload: DailyRequest,
         _auth: AuthDecision = Depends(require_auth),  # noqa: B008 -- FastAPI dependency declaration
     ) -> dict[str, Any]:
+        query = daily_service.query
+        if payload.on_demand and len(payload.symbols) <= _SMALL_BATCH_BACKFILL_LIMIT:
+            query = daily_service.query_on_demand
         return await run_in_threadpool(
-            daily_service.query,
+            query,
             symbols=payload.symbols,
             start_date=payload.start_date,
             end_date=payload.end_date,

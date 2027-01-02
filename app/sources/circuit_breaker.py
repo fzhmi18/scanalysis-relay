@@ -105,7 +105,7 @@ def run_with_failover(
                 backup_name,
             )
         except Exception as exc:  # noqa: BLE001
-            reason = f"{type(exc).__name__}: {exc}"
+            reason = type(exc).__name__
             breaker.record_failure(task, primary_name, reason)
             logger.warning(
                 "Primary source error for task=%s (%s: %s); switching to backup=%s",
@@ -129,7 +129,7 @@ def run_with_failover(
         breaker.record_success(task, backup_name)
         return backup_name, backup_res
     except Exception as exc:
-        breaker.record_failure(task, backup_name, f"{type(exc).__name__}: {exc}")
+        breaker.record_failure(task, backup_name, type(exc).__name__)
         raise ProviderRequestError(
-            f"All sources failed for task={task} (primary={primary_name}, backup={backup_name}): {exc}"
+            f"All sources failed for task={task} (primary={primary_name}, backup={backup_name})"
         ) from exc

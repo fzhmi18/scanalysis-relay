@@ -527,7 +527,7 @@ class TencentClient:
                     if attempt < 2:
                         time.sleep(0.4 * (2**attempt))
             if body is None:
-                logger.warning("Tencent daily chunk skipped for %s (%s): %s", std, param_str, last_exc)
+                logger.warning("Tencent daily chunk skipped (%s)", type(last_exc).__name__)
                 continue
             succeeded_chunks += 1
 

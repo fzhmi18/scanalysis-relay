@@ -100,6 +100,12 @@ class DailyService:
 
     def query_on_demand(self, *, symbols: list[str], start_date: date | None = None,
                         end_date: date | None = None, asset_type: str = "stock") -> dict:
+        """Return canonical raw bars for any asset type, supplementing missing symbols.
+
+        An empty response (including suspension) tries the next source. If all
+        sources fail for a symbol, raise sanitized ProviderRequestError rather
+        than silently return an incomplete batch as a successful response.
+        """
         norm = normalize_unique_symbols(symbols, asset_type=asset_type)
         try:
             local = self.query(symbols=norm, start_date=None, end_date=None, asset_type=asset_type)
