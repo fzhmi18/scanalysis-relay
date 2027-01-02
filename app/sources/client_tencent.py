@@ -257,7 +257,12 @@ class TencentClient:
 
         Omits suspended, delisted, or missing order-book symbols instead of fabricating 0s.
         """
-        snaps = self.fetch_quotes_batch(symbols, asset_type="stock")
+        snaps = {}
+        for kind in ("stock", "etf"):
+            group = [s for s in symbols if ("etf" if s[:2] in
+                     ("50", "51", "52", "56", "58", "15", "16", "18") else "stock") == kind]
+            if group:
+                snaps.update(self.fetch_quotes_batch(group, asset_type=kind))
         depth: dict[str, dict] = {}
         for sym, snap in snaps.items():
             if snap.suspended:

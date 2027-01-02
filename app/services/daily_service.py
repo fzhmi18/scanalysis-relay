@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any
 
@@ -9,11 +10,13 @@ import polars as pl
 
 from ..cache import normalize_unique_symbols
 from ..schemas import DAILY_COLUMNS
-from ..sources.circuit_breaker import SourceCircuitBreaker, run_with_failover
+from ..sources.circuit_breaker import SourceCircuitBreaker
 from ..sources.client_tencent import TencentClient
 from ..sources.eastmoney_client import EastmoneyClient
 from ..sources.tdx_client import TdxClient
-from ..storage.atomic_parquet import AtomicParquetStore, PublishResult, df_to_json_rows
+from ..storage.atomic_parquet import AtomicParquetStore, CacheNotReadyError, PublishResult, df_to_json_rows
+from ..sources.errors import ProviderRequestError
+from .on_demand import OnDemandCache
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,7 @@ class DailyService:
         self._tdx = tdx_client
         self._em = eastmoney_client
         self._breaker = breaker
+        self._on_demand = OnDemandCache(ttl=300, capacity=128)
 
     def is_ready(self, asset_type: str = "stock") -> bool:
         return self._store.is_ready(_dataset_name(asset_type))
@@ -67,6 +71,47 @@ class DailyService:
             "columns": list(DAILY_COLUMNS),
             "rows": df_to_json_rows(filtered, DAILY_COLUMNS),
         }
+
+    def _fetch_symbol(self, symbol: str, asset_type: str, limit: int = 800) -> list[dict]:
+        # Independent fallback per symbol avoids dropping successful symbols in a batch.
+        task = f"daily_{asset_type}"
+        for name, provider in (("tdx_daily", self._tdx), ("tencent_daily", self._tencent),
+                               ("eastmoney_daily", self._em)):
+            if self._breaker.is_open(task, name):
+                continue
+            try:
+                kwargs = {"asset_type": asset_type}
+                if provider is self._tencent:
+                    kwargs["limit"] = limit
+                rows = provider.fetch_daily_unadjusted(symbol, **kwargs)
+                if rows:
+                    self._breaker.record_success(task, name)
+                    return rows
+                self._breaker.record_failure(task, name, "Empty daily response")
+            except Exception as exc:
+                self._breaker.record_failure(task, name, type(exc).__name__)
+                logger.warning("Daily source unavailable (%s)", name)
+        raise ProviderRequestError("Daily sources unavailable")
+
+    def query_on_demand(self, *, symbols: list[str], start_date: date | None = None,
+                        end_date: date | None = None, asset_type: str = "stock") -> dict:
+        norm = normalize_unique_symbols(symbols, asset_type=asset_type)
+        try:
+            local = self.query(symbols=norm, start_date=None, end_date=None, asset_type=asset_type)
+            rows = [dict(zip(local["columns"], row)) for row in local["rows"]]
+        except CacheNotReadyError:
+            rows = []
+        present = {r["symbol"] for r in rows}
+        missing = [sym for sym in norm if sym not in present]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = pool.map(lambda sym: self._on_demand.get(
+                (asset_type, sym), lambda: self._fetch_symbol(sym, asset_type)), missing)
+            for result in results:
+                rows.extend(result)
+        rows = [r for r in rows if (start_date is None or r["date"] >= start_date.isoformat())
+                and (end_date is None or r["date"] <= end_date.isoformat())]
+        rows.sort(key=lambda r: (r["symbol"], r["date"]))
+        return {"columns": list(DAILY_COLUMNS), "rows": [[r.get(c) for c in DAILY_COLUMNS] for r in rows]}
 
     def publish_bars(
         self,
@@ -98,25 +143,7 @@ class DailyService:
     def refresh(self, symbols: list[str], *, asset_type: str = "stock", limit: int = 800) -> PublishResult:
         norm = normalize_unique_symbols(symbols, asset_type=asset_type)
 
-        def _fetch_primary() -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            for sym in norm:
-                rows.extend(self._tencent.fetch_daily_unadjusted(sym, asset_type=asset_type, limit=limit))
-            return rows
-
-        def _fetch_backup() -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            for sym in norm:
-                rows.extend(self._em.fetch_daily_unadjusted(sym, asset_type=asset_type))
-            return rows
-
-        src, bars = run_with_failover(
-            task=f"daily_{asset_type}",
-            primary_name="tencent_daily",
-            primary_fn=_fetch_primary,
-            backup_name="eastmoney_daily",
-            backup_fn=_fetch_backup,
-            breaker=self._breaker,
-            is_valid_fn=lambda r: len(r) > 0,
-        )
-        return self.publish_bars(bars, asset_type=asset_type, source=src)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches = pool.map(lambda sym: self._fetch_symbol(sym, asset_type, limit), norm)
+            bars = [bar for batch in batches for bar in batch]
+        return self.publish_bars(bars, asset_type=asset_type, source="daily_failover")

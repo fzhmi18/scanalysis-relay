@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import hashlib
 import logging
+import threading
 from typing import Any
 
 import httpx
@@ -17,7 +18,7 @@ from .auth import (
     AuthDecision,
     LicenseGateAuthenticator,
     PerKeyRateLimiter,
-    extract_bearer_token,
+    extract_api_key,
     extract_client_ip,
     hash_key,
 )
@@ -178,12 +179,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if cfg.realtime_poll_enabled or cfg.collector_enabled:
+            bootstrap = threading.Thread(target=_app.state.tickflow_adapter.initialize,
+                                         name="scanalysis-universe-bootstrap", daemon=True)
+            bootstrap.start()
         collector.start()
         realtime_service.start()
         scheduler.start()
         try:
             yield
         finally:
+            _app.state.tickflow_adapter.stop()
             scheduler.stop()
             realtime_service.stop()
             collector.stop()
@@ -223,6 +229,8 @@ def create_app(
     app.state.realtime_service = realtime_service
     app.state.universe_resolver = universe_resolver
     app.state.scheduler = scheduler
+    app.state.tencent_client = tc
+    app.state.sina_client = sc
 
     @app.exception_handler(CacheNotReadyError)
     async def handle_cache_not_ready(_request: Request, exc: CacheNotReadyError) -> JSONResponse:
@@ -241,7 +249,7 @@ def create_app(
         )
 
     async def require_auth(request: Request) -> AuthDecision:
-        token = extract_bearer_token(request)
+        token = extract_api_key(request)
         rate_limiter.check_and_record(hash_key(token))
         client_ip = extract_client_ip(request, trusted_networks)
         return await authenticator.verify(
@@ -252,7 +260,7 @@ def create_app(
         )
 
     async def require_update_auth(request: Request) -> AuthDecision:
-        token = extract_bearer_token(request)
+        token = extract_api_key(request)
         update_rate_limiter.check_and_record(hash_key(token))
         client_ip = extract_client_ip(request, trusted_networks)
         return await authenticator.verify(
@@ -290,7 +298,7 @@ def create_app(
 
     @app.get("/v1/auth/verify", response_model=AuthVerifyResponse)
     async def verify_auth(request: Request) -> AuthVerifyResponse:
-        token = extract_bearer_token(request)
+        token = extract_api_key(request)
         rate_limiter.check_and_record(hash_key(token))
         client_ip = extract_client_ip(request, trusted_networks)
         decision = await authenticator.verify(
@@ -503,6 +511,10 @@ def create_app(
             headers=headers,
         )
 
+    from .routers.tickflow import TickFlowAdapter, create_router
+
+    app.state.tickflow_adapter = TickFlowAdapter(app.state)
+    app.include_router(create_router(require_auth))
     return app
 
 

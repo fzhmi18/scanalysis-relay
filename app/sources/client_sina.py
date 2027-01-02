@@ -161,6 +161,7 @@ class SinaClient:
         symbol: str,
         asset_type: str = "stock",
         datalen: int = 1200,
+        scale: int = 1,
     ) -> list[dict]:
         """Fetch recent 1m bars (up to ~5 trading days) for a single symbol.
 
@@ -168,6 +169,8 @@ class SinaClient:
         Turnover `amount` is parsed in yuan (元) when provided by Sina, or `None` if absent.
         Retries up to 2 times with exponential backoff on timeout, transport error, or HTTP 5xx.
         """
+        if scale not in (1, 5, 15, 30, 60):
+            raise ValueError("Unsupported minute scale")
         sina_code = to_sina_code(symbol, asset_type=asset_type)
         std_symbol = from_vendor_code(sina_code)
 
@@ -179,7 +182,7 @@ class SinaClient:
                         _SINA_KLINE_URL,
                         params={
                             "symbol": sina_code,
-                            "scale": "1",
+                            "scale": str(scale),
                             "ma": "no",
                             "datalen": str(datalen),
                         },

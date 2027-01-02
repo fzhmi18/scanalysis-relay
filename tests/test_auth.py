@@ -491,3 +491,42 @@ def test_verify_non_200_error_shape_unchanged_even_with_expiration_date():
         )
         assert resp.status_code == 403
         assert resp.json() == {"detail": "API Key 已过期"}
+
+@pytest.mark.parametrize("raw_key", ["dual-header-key", "  dual-header-key  "])
+def test_x_api_key_authenticates_and_uses_same_cache_as_bearer(raw_key, caplog):
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"valid": True, "result": "VALID"})
+    app = create_app(
+        _make_settings(realtime_poll_enabled=False, scheduler_enabled=False),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tencent_client=_DummyTencent(), sina_client=_DummySina(),
+    )
+    with caplog.at_level(logging.DEBUG), TestClient(app) as client:
+        for headers in ({"x-api-key": raw_key}, {"Authorization": "Bearer dual-header-key"}):
+            response = client.post("/v1/depth5", json={"symbols": ["600519.SH"]}, headers=headers)
+            assert response.status_code == 200
+        assert len(calls) == 1
+        assert app.state.authenticator.cache_size() == 1
+        assert len(app.state.rate_limiter._windows) == 1
+    assert "dual-header-key" not in caplog.text
+
+
+@pytest.mark.parametrize("headers", [
+    {"x-api-key": "  "},
+    {"Authorization": "", "x-api-key": "fallback-must-not-work"},
+    {"Authorization": "Basic bad", "x-api-key": "fallback-must-not-work"},
+    {"Authorization": "Bearer  ", "x-api-key": "fallback-must-not-work"},
+])
+def test_dual_header_invalid_requests_keep_legacy_error_envelope(headers):
+    app = create_app(
+        _make_settings(realtime_poll_enabled=False, scheduler_enabled=False),
+        auth_http_client=httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: pytest.fail("Malformed credentials must not reach LicenseGate"))),
+        tencent_client=_DummyTencent(), sina_client=_DummySina(),
+    )
+    with TestClient(app) as client:
+        response = client.post("/v1/depth5", json={"symbols": ["600519.SH"]}, headers=headers)
+        assert response.status_code == 401
+        assert set(response.json()) == {"detail"}

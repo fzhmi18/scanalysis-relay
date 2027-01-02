@@ -124,6 +124,16 @@ def extract_bearer_token(request: Request) -> str:
     return parts[1].strip()
 
 
+def extract_api_key(request: Request) -> str:
+    """Prefer strict Bearer authentication; fall back only when the header is absent."""
+    if "authorization" in request.headers:
+        return extract_bearer_token(request)
+    token = request.headers.get("x-api-key", "").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="缺少 Authorization 请求头")
+    return token
+
+
 class PerKeyRateLimiter:
     """Thread-safe 60-second sliding-window rate limiter keyed by SHA-256 key hash."""
 
@@ -336,7 +346,7 @@ class LicenseGateAuthenticator:
                 "LicenseGate denied request (key_hash=%s, ip=%s, result=%s, status=%d)",
                 key_tag,
                 client_ip,
-                decision.result,
+                decision.result if decision.result in _RESULT_MAP else "UNKNOWN",
                 decision.status_code,
             )
             raise HTTPException(status_code=decision.status_code, detail=decision.message)

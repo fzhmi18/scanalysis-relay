@@ -15,6 +15,7 @@ from ..sources.circuit_breaker import SourceCircuitBreaker, run_with_failover
 from ..sources.client_sina import SinaClient
 from ..sources.client_tencent import TencentClient
 from ..storage.atomic_parquet import CacheNotReadyError
+from .on_demand import OnDemandCache
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class RealtimeService:
         self._tencent = tencent_client
         self._sina = sina_client
         self._breaker = breaker
+        self._on_demand = OnDemandCache(ttl=3, capacity=32)
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -139,6 +141,27 @@ class RealtimeService:
 
         rows = [[row.get(c) for c in REALTIME_COLUMNS] for row in selected]
         return {"columns": list(REALTIME_COLUMNS), "rows": rows}
+
+    def query_on_demand(self, *, asset_type: str, symbols: list[str]) -> dict:
+        norm = normalize_unique_symbols(symbols, asset_type=asset_type)
+        with self._lock:
+            selected = {s: dict(self._snapshots[asset_type][s]) for s in norm
+                        if s in self._snapshots[asset_type]}
+        missing = [s for s in norm if s not in selected]
+        if missing:
+            def fetch():
+                _, rows = run_with_failover(
+                    task=f"realtime_demand_{asset_type}", primary_name="tencent_realtime",
+                    primary_fn=lambda: self._tencent.fetch_realtime_batch(missing, asset_type=asset_type),
+                    backup_name="sina_realtime",
+                    backup_fn=lambda: self._sina.fetch_realtime_batch(missing, asset_type=asset_type),
+                    breaker=self._breaker, is_valid_fn=lambda r: bool(r))
+                return rows
+            rows = self._on_demand.get((asset_type, tuple(sorted(missing))), fetch)
+            selected.update({r["symbol"]: r for r in rows if r["symbol"] in missing})
+        return {"columns": list(REALTIME_COLUMNS),
+                "rows": [[_clean_cell(selected[s].get(c)) for c in REALTIME_COLUMNS]
+                         for s in norm if s in selected]}
 
     def _run_loop(self) -> None:
         interval = max(3.0, min(self._settings.realtime_poll_interval_seconds, 6.0))

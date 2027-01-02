@@ -80,9 +80,10 @@ class Depth5Cache:
         self,
         symbols: list[str],
         fetcher: Callable[[list[str]], dict[str, dict]],
+        asset_type: str = "stock",
     ) -> dict[str, dict]:
         """Fetch depth5 for `symbols`, querying upstream only for cache-missed symbols."""
-        norm_symbols = normalize_unique_symbols(symbols, asset_type="stock")
+        norm_symbols = normalize_unique_symbols(symbols, asset_type=asset_type)
         if not norm_symbols:
             return {}
 
@@ -154,6 +155,8 @@ class MinuteCache:
         history_ttl_seconds: float = 600.0,
         today_ttl_seconds: float = 15.0,
     ) -> None:
+        self._scale_lock = threading.Lock()
+        self._scales: dict[int, MinuteCache] = {}
         self._history_ttl = max(0.0, history_ttl_seconds)
         self._today_ttl = max(0.0, today_ttl_seconds)
         self._lock = threading.Lock()
@@ -165,6 +168,20 @@ class MinuteCache:
         # (symbol, asset_type) -> (expires_at, list[dict])
         self._today_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
         self._today_inflight: dict[tuple[str, str], Future[list[dict]]] = {}
+
+    def get_scaled_history(self, symbol: str, asset_type: str, fetcher: Callable,
+                           scale: int = 1) -> list[dict]:
+        if scale not in (1, 5, 15, 30, 60):
+            raise ValueError("Unsupported minute scale")
+        if scale == 1:
+            return self.get_history_bars(symbol, asset_type, fetcher)
+        with self._scale_lock:
+            cache = self._scales.get(scale)
+            if cache is None:
+                cache = MinuteCache(self._history_ttl, self._today_ttl)
+                self._scales[scale] = cache
+        return cache.get_history_bars(symbol, asset_type,
+                                     lambda sym, asset: fetcher(sym, asset, scale=scale))
 
     def stats(self) -> dict[str, int]:
         now = time.monotonic()
@@ -179,6 +196,8 @@ class MinuteCache:
             }
 
     def clear(self) -> None:
+        with self._scale_lock:
+            self._scales.clear()
         with self._lock:
             self._hist_day_cache.clear()
             self._hist_index_cache.clear()
